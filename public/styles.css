@@ -19,3 +19,4 @@ table{width:100%;border-collapse:collapse}th,td{text-align:left;padding:10px;bor
 .logo{width:72px;height:72px;object-fit:contain;border-radius:16px}
 .check{display:flex;gap:10px;align-items:flex-start;font-weight:400}.check input{width:auto;margin-top:4px}
 @media(max-width:640px){table{font-size:14px}.wrap{padding:12px}}
+.banner img,.preview img{width:100%;max-height:320px;object-fit:cover;border-radius:14px;margin-top:8px;display:block}.preview{display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:12px}.preview figure{margin:0}.preview figcaption{font-size:13px;color:#7a6a5c;margin-top:6px;word-break:break-word}

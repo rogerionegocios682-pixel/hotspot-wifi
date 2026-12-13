@@ -21,12 +21,14 @@ const fmtDate = (s) => s ? s.split('-').reverse().join('/') : '';
 async function captive(captiveToken) {
   const params = new URLSearchParams(location.search);
   let store;
-  try { store = (await api('/api/captive/' + captiveToken)).store; }
+  let banner = null;
+  try { const r = await api('/api/captive/' + captiveToken); store = r.store; banner = r.banner; }
   catch (e) { app.innerHTML = `<div class="center"><div class="card"><h1>Wi-Fi</h1><div class="error">${esc(e.message)}</div></div></div>`; return; }
   document.title = 'Wi-Fi — ' + store.name;
   app.innerHTML = `<div class="center"><div class="card">
     ${store.logoUrl ? `<img class="logo" src="${esc(store.logoUrl)}" alt="">` : ''}
     <h1>${esc(store.name)}</h1><p class="muted">${esc(store.welcome)}</p>
+    ${banner ? `<div class="banner"><strong>${esc(banner.title)}</strong>${banner.images.map(im => `<img src="${esc(im.url)}" alt="${esc(im.name || banner.title)}">`).join('')}</div>` : ''}
     <form id="f">
       <label>Seu nome</label><input name="name" required autocomplete="name" placeholder="Como podemos te chamar?">
       <label>WhatsApp</label><input name="whatsapp" required inputmode="tel" placeholder="(81) 99999-9999">
@@ -205,17 +207,37 @@ async function panel() {
       <label>Título</label><input id="title" value="${isBday ? 'Aniversariantes do dia' : 'Promoção da semana'}">
       <label>Mensagem (use {nome}, {loja}, {cupom})</label>
       <textarea id="message" rows="4">${esc(isBday ? store.birthdayMessage : store.promoMessage)}</textarea>
+      <label>Banner / imagens da campanha (opcional, até 3)</label>
+      <input id="images" type="file" accept="image/png,image/jpeg,image/webp" multiple>
+      <p class="muted">PNG, JPG ou WebP. A imagem é reduzida automaticamente, aparece no histórico, na página do cliente e o link vai junto na mensagem do WhatsApp.</p>
+      <div id="preview" class="preview"></div>
       <div id="msg"></div>
       <button class="btn block" id="create">${isBday ? 'Gerar fila de aniversariantes de hoje' : 'Criar campanha para quem aceita promoções'}</button>
       <p class="muted">Envio assistido: toque em Enviar em cada contato e confirme no WhatsApp. Com a API oficial configurada, o disparo é automático por template aprovado.</p></div>
       <div id="history"></div>`;
+    let campaignImages = [];
+    const renderPreview = () => {
+      document.getElementById('preview').innerHTML = campaignImages.map((im, i) =>
+        `<figure><img src="${im.dataUrl}" alt=""><figcaption>${esc(im.name)} <button type="button" class="btn secondary" data-remove="${i}">Remover</button></figcaption></figure>`).join('');
+      document.querySelectorAll('[data-remove]').forEach(b => b.onclick = () => { campaignImages.splice(Number(b.dataset.remove), 1); renderPreview(); });
+    };
+    document.getElementById('images').onchange = async (e) => {
+      try {
+        const files = [...e.target.files].slice(0, 3 - campaignImages.length);
+        for (const f of files) campaignImages.push(await compressImage(f));
+        renderPreview();
+      } catch (err) { document.getElementById('msg').innerHTML = `<div class="error">${esc(err.message)}</div>`; }
+      e.target.value = '';
+    };
     document.getElementById('create').onclick = async () => {
-      try { await createCampaign(u.storeId, isBday ? 'BIRTHDAY' : 'PROMO', document.getElementById('title').value, document.getElementById('message').value); panel(); }
+      try { await createCampaign(u.storeId, isBday ? 'BIRTHDAY' : 'PROMO', document.getElementById('title').value, document.getElementById('message').value, campaignImages); panel(); }
       catch (e) { document.getElementById('msg').innerHTML = `<div class="error">${esc(e.message)}</div>`; }
     };
     const { campaigns } = await api(`/api/stores/${u.storeId}/campaigns`);
     document.getElementById('history').innerHTML = campaigns.map(cmp => `<div class="card">
-      <h2>${esc(cmp.title)}</h2><p class="muted">${new Date(cmp.createdAt).toLocaleString('pt-BR')} · ${cmp.recipients.length} destinatários · ${esc(cmp.status)}</p>
+      <h2>${esc(cmp.title)}</h2>
+      ${cmp.images?.length ? `<div class="preview">${cmp.images.map(im => `<figure><img src="${esc(im.url)}" alt="${esc(im.name || cmp.title)}"></figure>`).join('')}</div>` : ''}
+      <p class="muted">${new Date(cmp.createdAt).toLocaleString('pt-BR')} · ${cmp.recipients.length} destinatários · ${esc(cmp.status)}</p>
       ${cmp.recipients.map(r => `<p>${esc(r.name)} · ${esc(fmtPhone(r.phone))} ${r.sentAt ? '✅ enviado' :
         `<a class="btn whats" target="_blank" href="${esc(r.waLink)}">Enviar no WhatsApp</a>
          <button class="btn secondary" data-sent="${cmp.id}:${r.contactId}">Marcar enviado</button>`}</p>`).join('') || '<p class="muted">Sem destinatários.</p>'}
@@ -262,8 +284,22 @@ async function panel() {
     };
   }
 }
-async function createCampaign(storeId, type, title, message) {
-  return api(`/api/stores/${storeId}/campaigns`, { method: 'POST', body: JSON.stringify({ type, title, message }) });
+async function createCampaign(storeId, type, title, message, images = []) {
+  return api(`/api/stores/${storeId}/campaigns`, { method: 'POST', body: JSON.stringify({ type, title, message, images }) });
+}
+async function compressImage(file) {
+  if (!['image/png', 'image/jpeg', 'image/webp'].includes(file.type)) throw new Error('Envie imagem PNG, JPG ou WebP.');
+  if (file.size > 8 * 1024 * 1024) throw new Error('Imagem muito grande. Escolha uma de até 8MB.');
+  const bitmap = await createImageBitmap(file);
+  const scale = Math.min(1, 1200 / bitmap.width, 1200 / bitmap.height);
+  const canvas = document.createElement('canvas');
+  canvas.width = Math.max(1, Math.round(bitmap.width * scale));
+  canvas.height = Math.max(1, Math.round(bitmap.height * scale));
+  canvas.getContext('2d').drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+  let dataUrl = canvas.toDataURL('image/jpeg', 0.82);
+  if (dataUrl.length > 1_200_000) dataUrl = canvas.toDataURL('image/jpeg', 0.62);
+  if (dataUrl.length > 1_200_000) throw new Error('Imagem ainda ficou grande após reduzir. Tente outra imagem.');
+  return { name: file.name, dataUrl };
 }
 async function masterPanel() {
   const { stores } = await api('/api/master/stores');

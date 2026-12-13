@@ -119,13 +119,43 @@ function send(res, status, obj, type = 'application/json; charset=utf-8') {
 }
 async function bodyJson(req) {
   const chunks = [];
-  for await (const c of req) { chunks.push(c); if (Buffer.concat(chunks).length > 1e6) throw new Error('large'); }
+  for await (const c of req) { chunks.push(c); if (Buffer.concat(chunks).length > 4_500_000) throw new Error('large'); }
   return chunks.length ? JSON.parse(Buffer.concat(chunks).toString() || '{}') : {};
 }
 const renderMsg = (tpl, contact, store) => String(tpl || '')
   .replaceAll('{nome}', contact.name.split(' ')[0])
   .replaceAll('{loja}', store.name)
   .replaceAll('{cupom}', store.birthdayCoupon || '');
+
+// Imagens de campanha: até 3, PNG/JPG/WebP, validadas por assinatura, máx. ~900KB cada após compressão no navegador.
+function validateImages(input) {
+  if (input == null) return [];
+  if (!Array.isArray(input) || input.length > 3) return null;
+  const out = [];
+  for (const item of input) {
+    const dataUrl = typeof item === 'string' ? item : item?.dataUrl;
+    const m = /^data:image\/(png|jpeg|webp);base64,([A-Za-z0-9+/=]+)$/.exec(String(dataUrl || ''));
+    if (!m || dataUrl.length > 1_250_000) return null;
+    const buf = Buffer.from(m[2], 'base64');
+    const sigOk = m[1] === 'png' ? buf.subarray(0, 8).equals(Buffer.from([137,80,78,71,13,10,26,10]))
+      : m[1] === 'jpeg' ? (buf[0] === 0xff && buf[1] === 0xd8)
+      : (buf.subarray(0,4).toString() === 'RIFF' && buf.subarray(8,12).toString() === 'WEBP');
+    if (!sigOk || buf.length > 900_000) return null;
+    out.push({ id: id('img'), mime: 'image/' + m[1], dataUrl, name: String(item?.name || 'banner').slice(0, 120) });
+  }
+  return out;
+}
+const campaignPublicImages = (c) => (c.images || []).map((im, i) => ({ id: im.id, name: im.name, url: `/api/campaign-image/${c.id}/${i}` }));
+const latestBanner = (storeId) => {
+  const c = [...db.campaigns].reverse().find(x => x.storeId === storeId && x.images?.length && x.type !== 'BIRTHDAY');
+  return c ? { title: c.title, images: campaignPublicImages(c) } : null;
+};
+const campaignView = (c) => ({ ...c, images: campaignPublicImages(c) });
+const originOf = (req) => {
+  const host = req.headers['x-forwarded-host'] || req.headers.host || 'localhost';
+  const proto = req.headers['x-forwarded-proto'] || (String(host).startsWith('localhost') ? 'http' : 'https');
+  return proto + '://' + host;
+};
 
 const routes = [];
 const route = (method, pattern, fn) => routes.push({ method, pattern, fn });
@@ -193,7 +223,7 @@ route('POST', /^\/api\/master\/stores\/([^/]+)\/(activate|deactivate)$/, (req, r
 route('GET', /^\/api\/captive\/([^/]+)$/, (req, res, m) => {
   const store = db.stores.find(s => s.captiveToken === m[1]);
   if (!store || store.status !== 'ACTIVE') return send(res, 404, { error: 'Hotspot não encontrado ou desativado.' });
-  send(res, 200, { store: publicStore(store) });
+  send(res, 200, { store: publicStore(store), banner: latestBanner(store.id) });
 });
 route('POST', /^\/api\/captive\/([^/]+)\/register$/, async (req, res, m) => {
   const store = db.stores.find(s => s.captiveToken === m[1]);
@@ -227,6 +257,15 @@ route('POST', /^\/api\/optout\/([^/]+)$/, (req, res, m) => {
   if (!contact) return send(res, 404, { error: 'Link inválido.' });
   contact.consent = false; contact.optOutAt = now(); save();
   send(res, 200, { message: 'Descadastro feito. Você não receberá mais promoções.' });
+});
+
+route('GET', /^\/api\/campaign-image\/([^/]+)\/(\d+)$/, (req, res, m) => {
+  const campaign = db.campaigns.find(c => c.id === m[1]);
+  const image = campaign?.images?.[Number(m[2])];
+  if (!image) return send(res, 404, { error: 'Imagem não encontrada.' });
+  const buf = Buffer.from(image.dataUrl.split(',')[1], 'base64');
+  res.writeHead(200, { 'Content-Type': image.mime, 'Cache-Control': 'public, max-age=86400', 'Content-Length': buf.length });
+  res.end(buf);
 });
 
 // QR Code da página da loja (SVG autenticado, para cartaz mesa/balcão)
@@ -296,22 +335,28 @@ route('POST', /^\/api\/stores\/([^/]+)\/campaigns$/, async (req, res, m) => {
   let recipients = db.contacts.filter(c => c.storeId === store.id && c.consent);
   if (type === 'BIRTHDAY') recipients = recipients.filter(c => isBirthday(c.birthDate));
   if (Array.isArray(b.contactIds) && b.contactIds.length) recipients = recipients.filter(c => b.contactIds.includes(c.id));
+  const images = validateImages(b.images);
+  if (!images) return send(res, 400, { error: 'Imagem inválida. Envie até 3 imagens PNG, JPG ou WebP de até 900KB cada após compressão.' });
   const template = b.message || (type === 'BIRTHDAY' ? store.birthdayMessage : store.promoMessage);
   const campaign = {
     id: id('cmp'), storeId: store.id, type, title: b.title || (type === 'BIRTHDAY' ? 'Aniversariantes do dia' : 'Promoção'),
-    message: template, createdAt: now(), status: 'READY',
-    recipients: recipients.map(c => ({
-      contactId: c.id, name: c.name, phone: c.phone, text: renderMsg(template, c, store),
-      waLink: 'https://wa.me/' + c.phone + '?text=' + encodeURIComponent(renderMsg(template, c, store)),
-      sentAt: null, channel: null,
-    })),
+    message: template, images, createdAt: now(), status: 'READY',
+    recipients: recipients.map(c => {
+      const baseText = renderMsg(template, c, store);
+      return { contactId: c.id, name: c.name, phone: c.phone, text: baseText, waLink: '', sentAt: null, channel: null };
+    }),
   };
+  const imgUrls = campaignPublicImages(campaign).map(im => originOf(req) + im.url);
+  campaign.recipients.forEach(r => {
+    if (imgUrls.length) r.text += '\n\n' + (imgUrls.length > 1 ? 'Veja as imagens da promoção:\n' + imgUrls.join('\n') : 'Veja a imagem da promoção: ' + imgUrls[0]);
+    r.waLink = 'https://wa.me/' + r.phone + '?text=' + encodeURIComponent(r.text);
+  });
   db.campaigns.push(campaign); audit('campaign.create', campaign.title); save();
-  send(res, 201, { campaign });
+  send(res, 201, { campaign: campaignView(campaign) });
 });
 route('GET', /^\/api\/stores\/([^/]+)\/campaigns$/, (req, res, m) => {
   if (!requireStore(req, res, m[1])) return;
-  send(res, 200, { campaigns: db.campaigns.filter(c => c.storeId === m[1]).sort((a, b) => b.createdAt.localeCompare(a.createdAt)) });
+  send(res, 200, { campaigns: db.campaigns.filter(c => c.storeId === m[1]).sort((a, b) => b.createdAt.localeCompare(a.createdAt)).map(campaignView) });
 });
 route('POST', /^\/api\/stores\/([^/]+)\/campaigns\/([^/]+)\/mark-sent$/, async (req, res, m) => {
   if (!requireStore(req, res, m[1])) return;
@@ -321,7 +366,7 @@ route('POST', /^\/api\/stores\/([^/]+)\/campaigns\/([^/]+)\/mark-sent$/, async (
   campaign.recipients.forEach(r => { if (!b.contactId || r.contactId === b.contactId) { r.sentAt = now(); r.channel = 'wa.me'; } });
   campaign.status = campaign.recipients.every(r => r.sentAt) ? 'SENT' : 'PARTIAL';
   save();
-  send(res, 200, { campaign });
+  send(res, 200, { campaign: campaignView(campaign) });
 });
 // Envio pela API oficial (só se a loja configurou token/número/template próprios)
 route('POST', /^\/api\/stores\/([^/]+)\/campaigns\/([^/]+)\/send-api$/, async (req, res, m) => {
@@ -348,7 +393,7 @@ route('POST', /^\/api\/stores\/([^/]+)\/campaigns\/([^/]+)\/send-api$/, async (r
   }
   campaign.status = campaign.recipients.every(r => r.sentAt) ? 'SENT' : 'PARTIAL';
   save();
-  send(res, 200, { sent, errors, campaign });
+  send(res, 200, { sent, errors, campaign: campaignView(campaign) });
 });
 
 const MIME = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript', '.css': 'text/css', '.svg': 'image/svg+xml', '.png': 'image/png', '.webmanifest': 'application/manifest+json' };

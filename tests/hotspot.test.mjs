@@ -86,6 +86,20 @@ try {
   const promo2 = await post(`/api/stores/${storeId}/campaigns`, { type: 'PROMO' }, storeToken);
   ok('descadastrado fora da campanha', promo2.data.campaign.recipients.length === 1);
 
+  // Banner/imagem de campanha
+  const png1x1 = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8Xw8AAwMCAO+ip1sAAAAASUVORK5CYII=';
+  const badImg = await post(`/api/stores/${storeId}/campaigns`, { type: 'PROMO', images: [{ name: 'x.png', dataUrl: 'data:image/png;base64,aGVsbG8=' }] }, storeToken);
+  ok('imagem falsa recusada', badImg.status === 400);
+  const withBanner = await post(`/api/stores/${storeId}/campaigns`, { type: 'PROMO', title: 'Promo com banner', images: [{ name: 'banner.png', dataUrl: png1x1 }] }, storeToken);
+  ok('campanha com banner criada sem expor dataUrl', withBanner.status === 201 && withBanner.data.campaign.images.length === 1 && !JSON.stringify(withBanner.data).includes('base64'));
+  ok('WhatsApp inclui link da imagem', decodeURIComponent(withBanner.data.campaign.recipients[0].waLink).includes('/api/campaign-image/'));
+  const imgRes = await fetch(base + withBanner.data.campaign.images[0].url);
+  ok('imagem pública da promoção abre', imgRes.status === 200 && (imgRes.headers.get('content-type') || '').includes('image/png'));
+  const captiveBanner = await req('/api/captive/' + captiveToken);
+  ok('banner aparece na página do cliente', captiveBanner.data.banner?.title === 'Promo com banner');
+  const otherCamps = await req(`/api/stores/${other.id}/campaigns`, {}, otherLogin.data.token);
+  ok('banner isolado por loja', otherCamps.data.campaigns.length === 0);
+
   // Exportação CSV
   const csvRes = await fetch(`${base}/api/stores/${storeId}/contacts.csv`, { headers: { Authorization: 'Bearer ' + storeToken } });
   const csv = await csvRes.text();
