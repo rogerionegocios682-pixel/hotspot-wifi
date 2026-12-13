@@ -1,0 +1,291 @@
+const app = document.getElementById('app');
+const esc = (s) => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const token = () => localStorage.getItem('hotspot_token');
+const user = () => { try { return JSON.parse(localStorage.getItem('hotspot_user')); } catch { return null; } };
+async function api(path, opts = {}) {
+  const r = await fetch(path, { ...opts, headers: { 'Content-Type': 'application/json', ...(token() ? { Authorization: 'Bearer ' + token() } : {}), ...(opts.headers || {}) } });
+  const data = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(data.error || 'Erro ' + r.status);
+  return data;
+}
+const maskPhone = (v) => {
+  let d = v.replace(/\D/g, '').slice(0, 11);
+  if (d.length > 6) return `(${d.slice(0,2)}) ${d.slice(2,7)}-${d.slice(7)}`;
+  if (d.length > 2) return `(${d.slice(0,2)}) ${d.slice(2)}`;
+  return d;
+};
+const fmtPhone = (p) => p && p.length === 13 ? `(${p.slice(2,4)}) ${p.slice(4,9)}-${p.slice(9)}` : p;
+const fmtDate = (s) => s ? s.split('-').reverse().join('/') : '';
+
+// ---------- Página cativa ----------
+async function captive(captiveToken) {
+  const params = new URLSearchParams(location.search);
+  let store;
+  try { store = (await api('/api/captive/' + captiveToken)).store; }
+  catch (e) { app.innerHTML = `<div class="center"><div class="card"><h1>Wi-Fi</h1><div class="error">${esc(e.message)}</div></div></div>`; return; }
+  document.title = 'Wi-Fi — ' + store.name;
+  app.innerHTML = `<div class="center"><div class="card">
+    ${store.logoUrl ? `<img class="logo" src="${esc(store.logoUrl)}" alt="">` : ''}
+    <h1>${esc(store.name)}</h1><p class="muted">${esc(store.welcome)}</p>
+    <form id="f">
+      <label>Seu nome</label><input name="name" required autocomplete="name" placeholder="Como podemos te chamar?">
+      <label>WhatsApp</label><input name="whatsapp" required inputmode="tel" placeholder="(81) 99999-9999">
+      <label>Data de nascimento</label><input name="birthDate" type="date" required>
+      <label class="check"><input type="checkbox" name="consent" required>
+        <span>Aceito receber promoções e novidades da ${esc(store.name)} pelo WhatsApp. Posso descadastrar quando quiser. (LGPD)</span></label>
+      <div id="msg"></div>
+      <button class="btn block" style="background:${esc(store.color)}">Conectar ao Wi-Fi</button>
+    </form></div>
+    <p class="muted" style="text-align:center">Hotspot Wi-Fi · Herculano Gestor</p></div>`;
+  const form = document.getElementById('f');
+  form.whatsapp.addEventListener('input', e => e.target.value = maskPhone(e.target.value));
+  form.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const msg = document.getElementById('msg');
+    try {
+      const r = await api('/api/captive/' + captiveToken + '/register', { method: 'POST', body: JSON.stringify({
+        name: form.name.value, whatsapp: form.whatsapp.value, birthDate: form.birthDate.value, consent: form.consent.checked }) });
+      // Liberação no roteador: MikroTik usa $(link-login-only) via parâmetros; redirect genérico se informado.
+      const mikrotik = params.get('link-login-only') || params.get('login-url');
+      const redirect = params.get('dst') || params.get('redirect') || params.get('continue');
+      app.innerHTML = `<div class="center"><div class="card" style="text-align:center">
+        <h1>🎉 ${esc(r.message)}</h1>
+        ${r.birthdayToday && r.coupon ? `<div class="ok">Feliz aniversário! Seu cupom: <strong>${esc(r.coupon)}</strong></div>` : ''}
+        <p class="muted">Você já pode navegar. Fique de olho no WhatsApp: promoções e surpresas de aniversário chegam por lá.</p>
+        ${mikrotik ? `<a class="btn block" href="${esc(mikrotik)}?dst=${encodeURIComponent(redirect || 'https://www.google.com')}">Liberar internet</a>` : ''}
+        <p><a href="${esc(r.optOutUrl)}">Não quero receber promoções</a></p>
+      </div></div>`;
+      if (!mikrotik && redirect) setTimeout(() => location.href = redirect, 2500);
+    } catch (err) { msg.innerHTML = `<div class="error">${esc(err.message)}</div>`; }
+  });
+}
+
+// ---------- Descadastro ----------
+async function optOut(t) {
+  app.innerHTML = `<div class="center"><div class="card"><h1>Promoções</h1><div id="msg"></div>
+    <button class="btn block" id="b">Confirmar descadastro</button></div></div>`;
+  document.getElementById('b').onclick = async () => {
+    try { const r = await api('/api/optout/' + t, { method: 'POST', body: '{}' });
+      document.getElementById('msg').innerHTML = `<div class="ok">${esc(r.message)}</div>`;
+    } catch (e) { document.getElementById('msg').innerHTML = `<div class="error">${esc(e.message)}</div>`; }
+  };
+}
+
+// ---------- Login / cadastro / master ----------
+function loginScreen(mode = 'login') {
+  app.innerHTML = `<div class="center"><div class="card">
+    <h1>Hotspot Wi-Fi</h1><p class="muted">Herculano Gestor — capte clientes pelo Wi-Fi e venda mais pelo WhatsApp.</p>
+    <div class="tabs">
+      <button data-m="login" class="${mode==='login'?'on':''}">Entrar</button>
+      <button data-m="register" class="${mode==='register'?'on':''}">Nova loja</button>
+      <button data-m="master" class="${mode==='master'?'on':''}">Acesso Master</button>
+    </div><div id="msg"></div><form id="f"></form></div></div>`;
+  app.querySelectorAll('[data-m]').forEach(b => b.onclick = () => loginScreen(b.dataset.m));
+  const f = document.getElementById('f'); const msg = document.getElementById('msg');
+  if (mode === 'login') f.innerHTML = `
+    <label>E-mail</label><input name="email" type="email" required>
+    <label>Senha</label><input name="password" type="password" required>
+    <button class="btn block">Entrar</button>`;
+  if (mode === 'register') f.innerHTML = `
+    <label>Nome da loja</label><input name="storeName" required>
+    <label>Responsável</label><input name="ownerName" required>
+    <label>WhatsApp da loja</label><input name="phone" inputmode="tel">
+    <label>E-mail</label><input name="email" type="email" required>
+    <label>Senha</label><input name="password" type="password" required minlength="8">
+    <button class="btn block">Cadastrar loja</button>
+    <p class="muted">O cadastro nasce pendente e o administrador ativa.</p>`;
+  if (mode === 'master') f.innerHTML = `
+    <p class="muted">Administrador: Rogerio Herculano (${'rogerionegocios682@gmail.com'}). Primeiro acesso cria a senha master; depois, entre pela aba Entrar.</p>
+    <label>Senha master</label><input name="password" type="password" required minlength="8">
+    <button class="btn block">Criar senha master</button>`;
+  f.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const data = Object.fromEntries(new FormData(f));
+    try {
+      if (mode === 'register') {
+        const r = await api('/api/stores/register', { method: 'POST', body: JSON.stringify(data) });
+        msg.innerHTML = `<div class="ok">${esc(r.message)}</div>`; return;
+      }
+      const r = mode === 'master'
+        ? await api('/api/master/setup', { method: 'POST', body: JSON.stringify(data) })
+        : await api('/api/login', { method: 'POST', body: JSON.stringify(data) });
+      localStorage.setItem('hotspot_token', r.token);
+      localStorage.setItem('hotspot_user', JSON.stringify(r.user));
+      panel();
+    } catch (err) { msg.innerHTML = `<div class="error">${esc(err.message)}</div>`; }
+  });
+}
+
+// ---------- Painel ----------
+let currentTab = 'inicio';
+async function panel() {
+  const u = user();
+  if (!u || !token()) return loginScreen();
+  if (u.role === 'MASTER') return masterPanel();
+  let dash;
+  try { dash = await api(`/api/stores/${u.storeId}/dashboard`); }
+  catch (e) { localStorage.clear(); return loginScreen(); }
+  const store = dash.store;
+  const captiveUrl = location.origin + '/c/' + store.token;
+  app.innerHTML = `<div class="wrap">
+    <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap">
+      <div><h1>${esc(store.name)}</h1><p class="muted">Hotspot Wi-Fi · Herculano Gestor</p></div>
+      <button class="btn secondary" id="out">Sair</button></div>
+    <div class="tabs">${[['inicio','Início'],['contatos','Contatos'],['campanhas','Campanhas'],['aniversario','Aniversários'],['config','Configurações']]
+      .map(([k,l]) => `<button data-t="${k}" class="${currentTab===k?'on':''}">${l}</button>`).join('')}</div>
+    <div id="content"></div></div>`;
+  document.getElementById('out').onclick = () => { localStorage.clear(); loginScreen(); };
+  app.querySelectorAll('[data-t]').forEach(b => b.onclick = () => { currentTab = b.dataset.t; panel(); });
+  const c = document.getElementById('content');
+  if (currentTab === 'inicio') {
+    c.innerHTML = `<div class="grid">
+      ${[['Contatos captados',dash.stats.contacts],['Aceitam promoções',dash.stats.optedIn],['Aniversariantes hoje',dash.stats.birthdayToday],['Aniversariantes do mês',dash.stats.birthdayMonth],['Campanhas',dash.stats.campaigns]]
+        .map(([l,v]) => `<div class="card"><div class="stat">${v}</div><div class="muted">${l}</div></div>`).join('')}
+      </div>
+      <div class="card"><h2>Link do hotspot da loja</h2>
+      <p class="muted">Configure este endereço no roteador (página cativa) ou compartilhe para testar:</p>
+      <input readonly value="${esc(captiveUrl)}" onclick="this.select()">
+      <p><button class="btn secondary" id="copy">Copiar link</button>
+      <a class="btn whats" target="_blank" href="https://wa.me/?text=${encodeURIComponent('Conecte-se ao Wi-Fi da ' + store.name + ': ' + captiveUrl)}">Compartilhar no WhatsApp</a></p>
+      <h3>QR Code para mesa e balcão</h3>
+      <p class="muted">Imprima o cartaz e coloque na mesa/balcão. O cliente aponta a câmera, deixa WhatsApp e aniversário e recebe promoções e cupom de aniversário.</p>
+      <div id="qrbox" style="text-align:center"></div>
+      <p><button class="btn" id="poster">Imprimir cartaz com QR Code</button>
+      <button class="btn secondary" id="qrdown">Baixar QR Code</button></p></div>
+      ${dash.birthdayToday.length ? `<div class="card"><h2>🎂 Aniversariantes de hoje</h2>
+        ${dash.birthdayToday.map(x => `<p>${esc(x.name)} · ${esc(fmtPhone(x.phone))}</p>`).join('')}
+        <button class="btn" id="bday">Criar campanha de aniversário</button></div>` : ''}`;
+    document.getElementById('copy').onclick = () => navigator.clipboard.writeText(captiveUrl);
+    let qrSvg = '';
+    fetch(`/api/stores/${u.storeId}/qr.svg?origin=${encodeURIComponent(location.origin)}`, { headers: { Authorization: 'Bearer ' + token() } })
+      .then(r => r.text()).then(svg => { qrSvg = svg; document.getElementById('qrbox').innerHTML = svg.replace('<svg', '<svg style="width:220px;height:220px"'); }).catch(() => {});
+    document.getElementById('qrdown').onclick = () => {
+      const a = document.createElement('a');
+      a.href = URL.createObjectURL(new Blob([qrSvg], { type: 'image/svg+xml' }));
+      a.download = 'qr-hotspot-' + store.name.replace(/\s+/g, '-').toLowerCase() + '.svg'; a.click();
+    };
+    document.getElementById('poster').onclick = () => {
+      const w = window.open('', '_blank');
+      w.document.write(`<html><head><title>Cartaz ${esc(store.name)}</title><style>body{font-family:Arial;text-align:center;padding:40px}h1{font-size:42px}p{font-size:22px}svg{width:420px;height:420px}</style></head><body>
+      <h1>${esc(store.name)}</h1><p>📶 Aponte a câmera e conecte-se</p>${qrSvg}
+      <p>Deixe seu WhatsApp e aniversário<br>e receba <b>promoções e cupom de aniversário</b> 🎂</p>
+      <script>window.onload=()=>window.print()<\/script></body></html>`);
+      w.document.close();
+    };
+    const b = document.getElementById('bday');
+    if (b) b.onclick = async () => { await createCampaign(u.storeId, 'BIRTHDAY'); currentTab = 'campanhas'; panel(); };
+  }
+  if (currentTab === 'contatos') {
+    c.innerHTML = `<div class="card"><h2>Contatos</h2>
+      <div style="display:flex;gap:8px;flex-wrap:wrap">
+        <input id="q" placeholder="Buscar nome ou WhatsApp" style="flex:2">
+        <select id="filter" style="flex:1"><option value="">Todos</option><option value="opted-in">Aceitam promoções</option>
+        <option value="birthday-today">Aniversário hoje</option><option value="birthday-month">Aniversário no mês</option></select>
+        <button class="btn secondary" id="csv">Exportar CSV</button></div>
+      <div id="list" style="margin-top:14px"></div></div>`;
+    const load = async () => {
+      const q = document.getElementById('q').value, filter = document.getElementById('filter').value;
+      const { contacts } = await api(`/api/stores/${u.storeId}/contacts?q=${encodeURIComponent(q)}&filter=${filter}`);
+      document.getElementById('list').innerHTML = contacts.length ? `<table><tr><th>Nome</th><th>WhatsApp</th><th>Nascimento</th><th>Promoções</th><th>Visitas</th></tr>
+        ${contacts.map(x => `<tr><td>${esc(x.name)}</td><td>${esc(fmtPhone(x.phone))}</td><td>${esc(fmtDate(x.birthDate))}</td>
+        <td>${x.consent ? '✅ sim' : 'descadastrado'}</td><td>${x.visits || 1}</td></tr>`).join('')}</table>`
+        : '<p class="muted">Nenhum contato ainda. Compartilhe o link do hotspot.</p>';
+    };
+    document.getElementById('q').oninput = load;
+    document.getElementById('filter').onchange = load;
+    document.getElementById('csv').onclick = async () => {
+      const r = await fetch(`/api/stores/${u.storeId}/contacts.csv`, { headers: { Authorization: 'Bearer ' + token() } });
+      const a = document.createElement('a'); a.href = URL.createObjectURL(await r.blob()); a.download = 'contatos-hotspot.csv'; a.click();
+    };
+    load();
+  }
+  if (currentTab === 'campanhas' || currentTab === 'aniversario') {
+    const isBday = currentTab === 'aniversario';
+    c.innerHTML = `<div class="card"><h2>${isBday ? '🎂 Aniversário automático' : 'Nova campanha'}</h2>
+      <label>Título</label><input id="title" value="${isBday ? 'Aniversariantes do dia' : 'Promoção da semana'}">
+      <label>Mensagem (use {nome}, {loja}, {cupom})</label>
+      <textarea id="message" rows="4">${esc(isBday ? store.birthdayMessage : store.promoMessage)}</textarea>
+      <div id="msg"></div>
+      <button class="btn block" id="create">${isBday ? 'Gerar fila de aniversariantes de hoje' : 'Criar campanha para quem aceita promoções'}</button>
+      <p class="muted">Envio assistido: toque em Enviar em cada contato e confirme no WhatsApp. Com a API oficial configurada, o disparo é automático por template aprovado.</p></div>
+      <div id="history"></div>`;
+    document.getElementById('create').onclick = async () => {
+      try { await createCampaign(u.storeId, isBday ? 'BIRTHDAY' : 'PROMO', document.getElementById('title').value, document.getElementById('message').value); panel(); }
+      catch (e) { document.getElementById('msg').innerHTML = `<div class="error">${esc(e.message)}</div>`; }
+    };
+    const { campaigns } = await api(`/api/stores/${u.storeId}/campaigns`);
+    document.getElementById('history').innerHTML = campaigns.map(cmp => `<div class="card">
+      <h2>${esc(cmp.title)}</h2><p class="muted">${new Date(cmp.createdAt).toLocaleString('pt-BR')} · ${cmp.recipients.length} destinatários · ${esc(cmp.status)}</p>
+      ${cmp.recipients.map(r => `<p>${esc(r.name)} · ${esc(fmtPhone(r.phone))} ${r.sentAt ? '✅ enviado' :
+        `<a class="btn whats" target="_blank" href="${esc(r.waLink)}">Enviar no WhatsApp</a>
+         <button class="btn secondary" data-sent="${cmp.id}:${r.contactId}">Marcar enviado</button>`}</p>`).join('') || '<p class="muted">Sem destinatários.</p>'}
+      ${store.whatsappApi.tokenConfigured && cmp.recipients.some(r => !r.sentAt) ? `<button class="btn" data-api="${cmp.id}">Disparar pela API oficial</button>` : ''}
+      </div>`).join('') || '<div class="card muted">Nenhuma campanha ainda.</div>';
+    c.querySelectorAll('[data-sent]').forEach(b => b.onclick = async () => {
+      const [cid, contactId] = b.dataset.sent.split(':');
+      await api(`/api/stores/${u.storeId}/campaigns/${cid}/mark-sent`, { method: 'POST', body: JSON.stringify({ contactId }) }); panel();
+    });
+    c.querySelectorAll('[data-api]').forEach(b => b.onclick = async () => {
+      try { const r = await api(`/api/stores/${u.storeId}/campaigns/${b.dataset.api}/send-api`, { method: 'POST', body: '{}' });
+        alert('Enviados pela API: ' + r.sent); panel();
+      } catch (e) { alert(e.message); }
+    });
+  }
+  if (currentTab === 'config') {
+    c.innerHTML = `<div class="card"><h2>Configurações da loja e do hotspot</h2><form id="f">
+      <label>Nome da loja</label><input name="name" value="${esc(store.name)}">
+      <label>URL da logomarca</label><input name="logoUrl" value="${esc(store.logoUrl)}" placeholder="https://...">
+      <label>Cor principal</label><input name="color" type="color" value="${esc(store.color)}">
+      <label>Mensagem de boas-vindas</label><input name="welcome" value="${esc(store.welcome)}">
+      <label>Cupom de aniversário</label><input name="birthdayCoupon" value="${esc(store.coupon)}">
+      <label>Mensagem de aniversário</label><textarea name="birthdayMessage" rows="3">${esc(store.birthdayMessage)}</textarea>
+      <label>Mensagem de promoção</label><textarea name="promoMessage" rows="3">${esc(store.promoMessage)}</textarea>
+      <h2 style="margin-top:22px">API oficial do WhatsApp Business (opcional)</h2>
+      <p class="muted">Para disparo automático em massa. Exige conta Meta Business, número dedicado e template aprovado. Sem isso, use o envio assistido.</p>
+      <label>ID do número (Phone Number ID)</label><input name="phoneNumberId" value="${esc(store.whatsappApi.phoneNumberId)}">
+      <label>Token de acesso ${store.whatsappApi.tokenConfigured ? '(já configurado; preencha só para trocar)' : ''}</label><input name="waToken" type="password">
+      <label>Nome do template aprovado</label><input name="templateName" value="${esc(store.whatsappApi.templateName)}">
+      <div id="msg"></div><button class="btn block">Salvar configurações</button></form>
+      <p><button class="btn secondary" id="regen">Gerar novo link do hotspot</button></p></div>`;
+    document.getElementById('f').addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const d = Object.fromEntries(new FormData(e.target));
+      try {
+        await api(`/api/stores/${u.storeId}/settings`, { method: 'PUT', body: JSON.stringify({ ...d,
+          whatsappApi: { phoneNumberId: d.phoneNumberId, templateName: d.templateName, token: d.waToken } }) });
+        document.getElementById('msg').innerHTML = '<div class="ok">Salvo.</div>';
+      } catch (err) { document.getElementById('msg').innerHTML = `<div class="error">${esc(err.message)}</div>`; }
+    });
+    document.getElementById('regen').onclick = async () => {
+      if (!confirm('Gerar novo link invalida o atual no roteador. Continuar?')) return;
+      await api(`/api/stores/${u.storeId}/settings`, { method: 'PUT', body: JSON.stringify({ regenerateToken: true }) }); panel();
+    };
+  }
+}
+async function createCampaign(storeId, type, title, message) {
+  return api(`/api/stores/${storeId}/campaigns`, { method: 'POST', body: JSON.stringify({ type, title, message }) });
+}
+async function masterPanel() {
+  const { stores } = await api('/api/master/stores');
+  app.innerHTML = `<div class="wrap"><div style="display:flex;justify-content:space-between;align-items:center">
+    <div><h1>Painel Master</h1><p class="muted">Rogerio Herculano · Hotspot Wi-Fi</p></div>
+    <button class="btn secondary" id="out">Sair</button></div>
+    <div class="card"><h2>Lojas</h2>
+    ${stores.length ? `<table><tr><th>Loja</th><th>Responsável</th><th>Contatos</th><th>Status</th><th>Ação</th></tr>
+      ${stores.map(s => `<tr><td>${esc(s.name)}</td><td>${esc(s.ownerName)}</td><td>${s.contacts}</td><td>${esc(s.status)}</td>
+      <td>${s.status === 'ACTIVE' ? `<button class="btn secondary" data-a="deactivate:${s.id}">Desativar</button>`
+        : `<button class="btn" data-a="activate:${s.id}">Ativar</button>`}</td></tr>`).join('')}</table>`
+      : '<p class="muted">Nenhuma loja cadastrada.</p>'}</div></div>`;
+  document.getElementById('out').onclick = () => { localStorage.clear(); loginScreen(); };
+  app.querySelectorAll('[data-a]').forEach(b => b.onclick = async () => {
+    const [action, id] = b.dataset.a.split(':');
+    await api(`/api/master/stores/${id}/${action}`, { method: 'POST', body: '{}' }); masterPanel();
+  });
+}
+
+// ---------- Rotas ----------
+const path = location.pathname;
+if (path.startsWith('/c/')) captive(path.split('/')[2]);
+else if (path.startsWith('/descadastrar/')) optOut(path.split('/')[2]);
+else if (token() && user()) panel();
+else loginScreen();

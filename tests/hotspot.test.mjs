@@ -1,0 +1,98 @@
+import { spawn } from 'node:child_process';
+import fs from 'node:fs';
+import assert from 'node:assert';
+
+const PORT = 4199;
+const DATA = '/tmp/hotspot-test-data.json';
+fs.rmSync(DATA, { force: true });
+const proc = spawn('node', ['server.mjs'], {
+  cwd: new URL('..', import.meta.url).pathname,
+  env: { ...process.env, PORT: String(PORT), HOTSPOT_DATA: DATA, HOTSPOT_SECRET: 'test-secret' },
+  stdio: 'ignore',
+});
+const base = `http://localhost:${PORT}`;
+let passed = 0;
+const ok = (name, cond) => { assert(cond, name); passed++; console.log('ok -', name); };
+async function req(path, opts = {}, token) {
+  const r = await fetch(base + path, { ...opts, headers: { 'Content-Type': 'application/json', ...(token ? { Authorization: 'Bearer ' + token } : {}) } });
+  return { status: r.status, data: await r.json().catch(() => ({})) };
+}
+const post = (path, body, token) => req(path, { method: 'POST', body: JSON.stringify(body) }, token);
+const today = new Date();
+const birthToday = `1990-${String(today.getMonth() + 1).padStart(2, '0')}-${String(today.getDate()).padStart(2, '0')}`;
+
+try {
+  for (let i = 0; i < 50; i++) { try { await fetch(base + '/api/health'); break; } catch { await new Promise(r => setTimeout(r, 100)); } }
+
+  // Master + loja pendente + ativação
+  const master = await post('/api/master/setup', { password: 'master-senha-1' });
+  ok('master criado', master.status === 201 && master.data.user.role === 'MASTER');
+  const reg = await post('/api/stores/register', { storeName: 'Loja Teste', ownerName: 'Dona Teste', email: 'loja@teste.com', password: 'loja-senha-1', phone: '81999990000' });
+  ok('loja nasce pendente', reg.status === 201);
+  const blocked = await post('/api/login', { email: 'loja@teste.com', password: 'loja-senha-1' });
+  ok('loja pendente não entra', blocked.status === 403);
+  const stores = await req('/api/master/stores', {}, master.data.token);
+  const storeId = stores.data.stores[0].id;
+  const captiveToken = stores.data.stores[0].token;
+  await post(`/api/master/stores/${storeId}/activate`, {}, master.data.token);
+  const login = await post('/api/login', { email: 'loja@teste.com', password: 'loja-senha-1' });
+  ok('loja ativa entra', login.status === 200);
+  const storeToken = login.data.token;
+
+  // Segunda loja para isolamento
+  await post('/api/stores/register', { storeName: 'Outra Loja', ownerName: 'Outro', email: 'outra@teste.com', password: 'outra-senha-1' });
+  const stores2 = await req('/api/master/stores', {}, master.data.token);
+  const other = stores2.data.stores.find(s => s.name === 'Outra Loja');
+  await post(`/api/master/stores/${other.id}/activate`, {}, master.data.token);
+  const otherLogin = await post('/api/login', { email: 'outra@teste.com', password: 'outra-senha-1' });
+
+  // Página cativa: validações e cadastro
+  const pub = await req('/api/captive/' + captiveToken);
+  ok('página cativa pública mostra a loja', pub.status === 200 && pub.data.store.name === 'Loja Teste');
+  const noConsent = await post(`/api/captive/${captiveToken}/register`, { name: 'Ana', whatsapp: '(81) 98888-7777', birthDate: birthToday, consent: false });
+  ok('sem consentimento não cadastra', noConsent.status === 400);
+  const badPhone = await post(`/api/captive/${captiveToken}/register`, { name: 'Ana', whatsapp: '123', birthDate: birthToday, consent: true });
+  ok('WhatsApp inválido recusado', badPhone.status === 400);
+  const ana = await post(`/api/captive/${captiveToken}/register`, { name: 'Ana Silva', whatsapp: '(81) 98888-7777', birthDate: birthToday, consent: true });
+  ok('cadastro libera e detecta aniversário hoje', ana.status === 201 && ana.data.birthdayToday === true && ana.data.coupon);
+  await post(`/api/captive/${captiveToken}/register`, { name: 'Bruno', whatsapp: '81977776666', birthDate: '1995-01-15', consent: true });
+  const again = await post(`/api/captive/${captiveToken}/register`, { name: 'Ana Silva', whatsapp: '81988887777', birthDate: birthToday, consent: true });
+  ok('retorno do mesmo WhatsApp não duplica', again.status === 201);
+
+  // Painel: contatos, aniversariantes, isolamento
+  const contacts = await req(`/api/stores/${storeId}/contacts`, {}, storeToken);
+  ok('painel lista 2 contatos', contacts.data.contacts.length === 2);
+  const bday = await req(`/api/stores/${storeId}/contacts?filter=birthday-today`, {}, storeToken);
+  ok('aniversariante do dia é a Ana', bday.data.contacts.length === 1 && bday.data.contacts[0].name === 'Ana Silva');
+  const iso = await req(`/api/stores/${storeId}/contacts`, {}, otherLogin.data.token);
+  ok('outra loja não vê contatos (isolamento)', iso.status === 403);
+  const pubContacts = await req(`/api/stores/${storeId}/contacts`);
+  ok('contatos não são públicos', pubContacts.status === 401);
+
+  // Campanhas: aniversário e promoção com wa.me
+  const camp = await post(`/api/stores/${storeId}/campaigns`, { type: 'BIRTHDAY' }, storeToken);
+  ok('campanha de aniversário só para aniversariante', camp.status === 201 && camp.data.campaign.recipients.length === 1);
+  ok('link wa.me com mensagem e cupom', camp.data.campaign.recipients[0].waLink.startsWith('https://wa.me/5581988887777') && decodeURIComponent(camp.data.campaign.recipients[0].waLink).includes('ANIVERSARIO10'));
+  const promo = await post(`/api/stores/${storeId}/campaigns`, { type: 'PROMO', title: 'Promo' }, storeToken);
+  ok('promoção vai para quem consentiu', promo.data.campaign.recipients.length === 2);
+  const sent = await post(`/api/stores/${storeId}/campaigns/${promo.data.campaign.id}/mark-sent`, {}, storeToken);
+  ok('marcar enviado fecha a campanha', sent.data.campaign.status === 'SENT');
+  const apiNoCfg = await post(`/api/stores/${storeId}/campaigns/${camp.data.campaign.id}/send-api`, {}, storeToken);
+  ok('API oficial sem configuração não dispara', apiNoCfg.status === 400);
+
+  // Descadastro sai das campanhas
+  const optOut = await post(ana.data.optOutUrl.replace('/descadastrar/', '/api/optout/'), {});
+  ok('descadastro funciona', optOut.status === 200);
+  const promo2 = await post(`/api/stores/${storeId}/campaigns`, { type: 'PROMO' }, storeToken);
+  ok('descadastrado fora da campanha', promo2.data.campaign.recipients.length === 1);
+
+  // Exportação CSV
+  const csvRes = await fetch(`${base}/api/stores/${storeId}/contacts.csv`, { headers: { Authorization: 'Bearer ' + storeToken } });
+  const csv = await csvRes.text();
+  ok('CSV exporta contatos', csv.includes('Ana Silva') && csv.includes('5581988887777'));
+
+  console.log(`\n${passed} testes passaram.`);
+} finally {
+  proc.kill();
+  fs.rmSync(DATA, { force: true });
+}

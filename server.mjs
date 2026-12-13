@@ -1,0 +1,383 @@
+import http from 'node:http';
+import fs from 'node:fs';
+import path from 'node:path';
+import crypto from 'node:crypto';
+import { fileURLToPath } from 'node:url';
+
+const ROOT = path.dirname(fileURLToPath(import.meta.url));
+const DATA_FILE = process.env.HOTSPOT_DATA || path.join(ROOT, 'data.json');
+const PORT = Number(process.env.PORT || 4177);
+const MASTER_EMAIL = 'rogerionegocios682@gmail.com';
+const SECRET = process.env.HOTSPOT_SECRET || 'dev-secret-change-in-production';
+
+const empty = () => ({ users: [], stores: [], contacts: [], campaigns: [], audit: [] });
+function load() {
+  try { return { ...empty(), ...JSON.parse(fs.readFileSync(DATA_FILE, 'utf8')) }; }
+  catch { return empty(); }
+}
+let db = load();
+// Produção: Postgres compartilhado (Neon/Supabase) em tabela própria, sem tocar outros sistemas.
+// Aceita qualquer variável com endereço postgresql:// (padrão aprendido no PDV).
+const DB_URL = Object.values(process.env).find(v => typeof v === 'string' && /^postgres(ql)?:\/\//.test(v.trim()));
+const TABLE = process.env.VERCEL_ENV === 'preview' ? 'hotspot_state_preview_v2' : 'hotspot_state_v2';
+let pool = null, pendingSave = null, dbReady = null;
+async function ensureDb() {
+  if (!DB_URL) return;
+  if (!dbReady) dbReady = (async () => {
+    const { default: pg } = await import('pg');
+    pool = new pg.Pool({ connectionString: DB_URL.trim(), ssl: { rejectUnauthorized: false }, max: 1 });
+    await pool.query(`CREATE TABLE IF NOT EXISTS ${TABLE} (id int PRIMARY KEY, data jsonb NOT NULL, revision int NOT NULL DEFAULT 0, updated_at timestamptz NOT NULL DEFAULT now())`);
+  })();
+  await dbReady;
+  const r = await pool.query(`SELECT data FROM ${TABLE} WHERE id=1`);
+  db = r.rows.length ? { ...empty(), ...r.rows[0].data } : empty();
+}
+function save() {
+  if (DB_URL) {
+    const snapshot = JSON.stringify(db);
+    pendingSave = ensureDbReadyOnly().then(() => pool.query(
+      `INSERT INTO ${TABLE} (id,data,revision,updated_at) VALUES (1,$1::jsonb,1,now())
+       ON CONFLICT (id) DO UPDATE SET data=EXCLUDED.data, revision=${TABLE}.revision+1, updated_at=now()`, [snapshot]));
+    return;
+  }
+  fs.mkdirSync(path.dirname(DATA_FILE), { recursive: true });
+  const tmp = DATA_FILE + '.tmp';
+  fs.writeFileSync(tmp, JSON.stringify(db, null, 2));
+  fs.renameSync(tmp, DATA_FILE);
+}
+async function ensureDbReadyOnly() { if (!pool) { const keep = db; await ensureDb(); db = keep; } }
+const id = (p) => p + '_' + crypto.randomBytes(8).toString('hex');
+const now = () => new Date().toISOString();
+const hashPw = (pw) => {
+  const salt = crypto.randomBytes(16).toString('hex');
+  return salt + ':' + crypto.scryptSync(pw, salt, 64).toString('hex');
+};
+const checkPw = (pw, stored) => {
+  if (!stored || !stored.includes(':')) return false;
+  const [salt, hash] = stored.split(':');
+  const calc = crypto.scryptSync(pw, salt, 64);
+  return crypto.timingSafeEqual(calc, Buffer.from(hash, 'hex'));
+};
+const sign = (payload) => {
+  const body = Buffer.from(JSON.stringify(payload)).toString('base64url');
+  const sig = crypto.createHmac('sha256', SECRET).update(body).digest('base64url');
+  return body + '.' + sig;
+};
+const verify = (token) => {
+  try {
+    const [body, sig] = String(token || '').split('.');
+    const expect = crypto.createHmac('sha256', SECRET).update(body).digest('base64url');
+    if (!crypto.timingSafeEqual(Buffer.from(sig), Buffer.from(expect))) return null;
+    const p = JSON.parse(Buffer.from(body, 'base64url').toString());
+    if (p.exp && p.exp < Date.now()) return null;
+    return p;
+  } catch { return null; }
+};
+const session = (user) => sign({ sub: user.id, role: user.role, storeId: user.storeId || null, exp: Date.now() + 7 * 864e5 });
+const onlyDigits = (s) => String(s || '').replace(/\D/g, '');
+function validPhone(raw) {
+  let d = onlyDigits(raw);
+  if (d.startsWith('55') && d.length >= 12) d = d.slice(2);
+  return /^[1-9]\d9\d{8}$/.test(d) ? '55' + d : null;
+}
+function validBirth(s) {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(s || '')) return false;
+  const d = new Date(s + 'T12:00:00Z');
+  return !isNaN(d) && d < new Date() && d.getUTCFullYear() > 1900;
+}
+const isBirthday = (birth, date = new Date()) => {
+  const [, m, d] = birth.split('-').map(Number);
+  return m === date.getMonth() + 1 && d === date.getDate();
+};
+const publicStore = (s) => s && ({
+  id: s.id, name: s.name, logoUrl: s.logoUrl || '', color: s.color || '#9a4a1f',
+  welcome: s.welcome || 'Conecte-se ao nosso Wi-Fi', token: s.captiveToken,
+  coupon: s.birthdayCoupon || '', active: s.status === 'ACTIVE',
+});
+const safeUser = (u) => ({ id: u.id, name: u.name, email: u.email, role: u.role, storeId: u.storeId, status: u.status });
+function audit(action, detail) { db.audit.push({ id: id('aud'), action, detail, at: now() }); }
+
+function auth(req) {
+  const token = (req.headers.authorization || '').replace(/^Bearer\s+/i, '');
+  const p = verify(token);
+  if (!p) return null;
+  const user = db.users.find(u => u.id === p.sub && u.status === 'ACTIVE');
+  return user ? { user, payload: p } : null;
+}
+function requireStore(req, res, storeId) {
+  const a = auth(req);
+  if (!a) { send(res, 401, { error: 'Sessão expirada. Entre novamente.' }); return null; }
+  if (a.user.role !== 'MASTER' && a.user.storeId !== storeId) {
+    send(res, 403, { error: 'Sem acesso a esta loja.' }); return null;
+  }
+  return a;
+}
+function send(res, status, obj, type = 'application/json; charset=utf-8') {
+  const body = type.startsWith('application/json') ? JSON.stringify(obj) : obj;
+  res.writeHead(status, { 'Content-Type': type, 'Cache-Control': 'no-store' });
+  res.end(body);
+}
+async function bodyJson(req) {
+  const chunks = [];
+  for await (const c of req) { chunks.push(c); if (Buffer.concat(chunks).length > 1e6) throw new Error('large'); }
+  return chunks.length ? JSON.parse(Buffer.concat(chunks).toString() || '{}') : {};
+}
+const renderMsg = (tpl, contact, store) => String(tpl || '')
+  .replaceAll('{nome}', contact.name.split(' ')[0])
+  .replaceAll('{loja}', store.name)
+  .replaceAll('{cupom}', store.birthdayCoupon || '');
+
+const routes = [];
+const route = (method, pattern, fn) => routes.push({ method, pattern, fn });
+
+route('GET', /^\/api\/health$/, (req, res) => send(res, 200, {
+  ok: true, app: 'Hotspot Wi-Fi — Herculano Gestor',
+  backend: DB_URL ? 'postgres' : 'arquivo', tabela: DB_URL ? TABLE : null,
+  masterConfigured: db.users.some(u => u.role === 'MASTER'),
+  stores: db.stores.length, contacts: db.contacts.length,
+}));
+
+// --- Master / lojas ---
+route('POST', /^\/api\/master\/setup$/, async (req, res) => {
+  if (db.users.some(u => u.role === 'MASTER')) return send(res, 409, { error: 'Master já configurado.' });
+  const b = await bodyJson(req);
+  if (!b.password || b.password.length < 8) return send(res, 400, { error: 'Senha master precisa de 8+ caracteres.' });
+  const user = { id: id('usr'), name: 'Rogerio Herculano', email: MASTER_EMAIL, role: 'MASTER', storeId: null, status: 'ACTIVE', passwordHash: hashPw(b.password), createdAt: now() };
+  db.users.push(user); audit('master.setup', user.email); save();
+  send(res, 201, { token: session(user), user: safeUser(user) });
+});
+route('POST', /^\/api\/login$/, async (req, res) => {
+  const b = await bodyJson(req);
+  const user = db.users.find(u => u.email === String(b.email || '').toLowerCase().trim());
+  if (!user || !checkPw(b.password || '', user.passwordHash)) return send(res, 401, { error: 'E-mail ou senha incorretos.' });
+  if (user.status !== 'ACTIVE') return send(res, 403, { error: 'Cadastro aguardando ativação pelo administrador.' });
+  send(res, 200, { token: session(user), user: safeUser(user) });
+});
+route('POST', /^\/api\/stores\/register$/, async (req, res) => {
+  const b = await bodyJson(req);
+  const email = String(b.email || '').toLowerCase().trim();
+  if (!b.storeName || !b.ownerName || !/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email) || !b.password || b.password.length < 8)
+    return send(res, 400, { error: 'Preencha loja, responsável, e-mail válido e senha de 8+ caracteres.' });
+  if (db.users.some(u => u.email === email)) return send(res, 409, { error: 'E-mail já cadastrado.' });
+  const store = {
+    id: id('loja'), name: b.storeName, ownerName: b.ownerName, phone: validPhone(b.phone) || '',
+    status: 'PENDING', captiveToken: crypto.randomBytes(18).toString('hex'),
+    logoUrl: '', color: '#9a4a1f', welcome: 'Conecte-se ao nosso Wi-Fi e receba novidades',
+    birthdayCoupon: 'ANIVERSARIO10',
+    birthdayMessage: 'Feliz aniversário, {nome}! 🎉 A {loja} preparou um presente para você: use o cupom {cupom} hoje. Te esperamos!',
+    promoMessage: 'Olá, {nome}! A {loja} tem uma novidade para você. Passe aqui e aproveite!',
+    whatsappApi: { phoneNumberId: '', token: '', templateName: '', language: 'pt_BR' },
+    createdAt: now(),
+  };
+  const user = { id: id('usr'), name: b.ownerName, email, role: 'STORE_ADMIN', storeId: store.id, status: 'PENDING', passwordHash: hashPw(b.password), createdAt: now() };
+  db.stores.push(store); db.users.push(user); audit('store.register', store.name); save();
+  send(res, 201, { message: 'Cadastro recebido. Aguarde a ativação do administrador.', store: publicStore(store) });
+});
+route('GET', /^\/api\/master\/stores$/, (req, res) => {
+  const a = auth(req);
+  if (!a || a.user.role !== 'MASTER') return send(res, 403, { error: 'Só o master.' });
+  send(res, 200, { stores: db.stores.map(s => ({ ...publicStore(s), status: s.status, ownerName: s.ownerName, contacts: db.contacts.filter(c => c.storeId === s.id).length })) });
+});
+route('POST', /^\/api\/master\/stores\/([^/]+)\/(activate|deactivate)$/, (req, res, m) => {
+  const a = auth(req);
+  if (!a || a.user.role !== 'MASTER') return send(res, 403, { error: 'Só o master.' });
+  const store = db.stores.find(s => s.id === m[1]);
+  if (!store) return send(res, 404, { error: 'Loja não encontrada.' });
+  store.status = m[2] === 'activate' ? 'ACTIVE' : 'INACTIVE';
+  db.users.filter(u => u.storeId === store.id).forEach(u => u.status = store.status === 'ACTIVE' ? 'ACTIVE' : 'INACTIVE');
+  audit('store.' + m[2], store.name); save();
+  send(res, 200, { store: publicStore(store) });
+});
+
+// --- Página cativa pública ---
+route('GET', /^\/api\/captive\/([^/]+)$/, (req, res, m) => {
+  const store = db.stores.find(s => s.captiveToken === m[1]);
+  if (!store || store.status !== 'ACTIVE') return send(res, 404, { error: 'Hotspot não encontrado ou desativado.' });
+  send(res, 200, { store: publicStore(store) });
+});
+route('POST', /^\/api\/captive\/([^/]+)\/register$/, async (req, res, m) => {
+  const store = db.stores.find(s => s.captiveToken === m[1]);
+  if (!store || store.status !== 'ACTIVE') return send(res, 404, { error: 'Hotspot não encontrado ou desativado.' });
+  const b = await bodyJson(req);
+  const phone = validPhone(b.whatsapp);
+  if (!b.name || String(b.name).trim().length < 2) return send(res, 400, { error: 'Informe seu nome.' });
+  if (!phone) return send(res, 400, { error: 'WhatsApp inválido. Use DDD + número.' });
+  if (!validBirth(b.birthDate)) return send(res, 400, { error: 'Data de nascimento inválida.' });
+  if (b.consent !== true) return send(res, 400, { error: 'É preciso aceitar receber promoções para conectar.' });
+  let contact = db.contacts.find(c => c.storeId === store.id && c.phone === phone);
+  if (contact) {
+    contact.name = String(b.name).trim(); contact.birthDate = b.birthDate;
+    contact.consent = true; contact.consentAt = now(); contact.optOutAt = null; contact.lastSeenAt = now(); contact.visits = (contact.visits || 1) + 1;
+  } else {
+    contact = { id: id('cto'), storeId: store.id, name: String(b.name).trim(), phone, birthDate: b.birthDate, consent: true, consentAt: now(), optOutAt: null, visits: 1, createdAt: now(), lastSeenAt: now() };
+    db.contacts.push(contact);
+  }
+  save();
+  const optOutToken = sign({ contactId: contact.id, purpose: 'optout' });
+  send(res, 201, {
+    message: 'Cadastro feito! Internet liberada. 🎉',
+    birthdayToday: isBirthday(contact.birthDate),
+    coupon: isBirthday(contact.birthDate) ? store.birthdayCoupon : null,
+    optOutUrl: '/descadastrar/' + optOutToken,
+  });
+});
+route('POST', /^\/api\/optout\/([^/]+)$/, (req, res, m) => {
+  const p = verify(m[1]);
+  const contact = p && db.contacts.find(c => c.id === p.contactId);
+  if (!contact) return send(res, 404, { error: 'Link inválido.' });
+  contact.consent = false; contact.optOutAt = now(); save();
+  send(res, 200, { message: 'Descadastro feito. Você não receberá mais promoções.' });
+});
+
+// QR Code da página da loja (SVG autenticado, para cartaz mesa/balcão)
+route('GET', /^\/api\/stores\/([^/]+)\/qr\.svg$/, async (req, res, m, url) => {
+  if (!requireStore(req, res, m[1])) return;
+  const store = db.stores.find(s => s.id === m[1]);
+  if (!store) return send(res, 404, { error: 'Loja não encontrada.' });
+  const origin = url.searchParams.get('origin') || ('https://' + (req.headers.host || 'localhost'));
+  const { default: QRCode } = await import('qrcode');
+  const svg = await QRCode.toString(origin + '/c/' + store.captiveToken, { type: 'svg', margin: 1, width: 640 });
+  send(res, 200, svg, 'image/svg+xml');
+});
+
+// --- Painel da loja ---
+route('GET', /^\/api\/stores\/([^/]+)\/dashboard$/, (req, res, m) => {
+  if (!requireStore(req, res, m[1])) return;
+  const store = db.stores.find(s => s.id === m[1]);
+  if (!store) return send(res, 404, { error: 'Loja não encontrada.' });
+  const contacts = db.contacts.filter(c => c.storeId === store.id);
+  const today = contacts.filter(c => c.consent && isBirthday(c.birthDate));
+  const month = contacts.filter(c => c.consent && Number(c.birthDate.split('-')[1]) === new Date().getMonth() + 1);
+  send(res, 200, {
+    store: { ...publicStore(store), status: store.status, birthdayMessage: store.birthdayMessage, promoMessage: store.promoMessage,
+      whatsappApi: { phoneNumberId: store.whatsappApi.phoneNumberId, templateName: store.whatsappApi.templateName, language: store.whatsappApi.language, tokenConfigured: Boolean(store.whatsappApi.token) } },
+    stats: { contacts: contacts.length, optedIn: contacts.filter(c => c.consent).length, birthdayToday: today.length, birthdayMonth: month.length, campaigns: db.campaigns.filter(c => c.storeId === store.id).length },
+    birthdayToday: today,
+  });
+});
+route('GET', /^\/api\/stores\/([^/]+)\/contacts$/, (req, res, m, url) => {
+  if (!requireStore(req, res, m[1])) return;
+  let contacts = db.contacts.filter(c => c.storeId === m[1]);
+  const q = (url.searchParams.get('q') || '').toLowerCase();
+  const filter = url.searchParams.get('filter');
+  if (q) contacts = contacts.filter(c => c.name.toLowerCase().includes(q) || c.phone.includes(onlyDigits(q)));
+  if (filter === 'birthday-today') contacts = contacts.filter(c => isBirthday(c.birthDate));
+  if (filter === 'birthday-month') contacts = contacts.filter(c => Number(c.birthDate.split('-')[1]) === new Date().getMonth() + 1);
+  if (filter === 'opted-in') contacts = contacts.filter(c => c.consent);
+  send(res, 200, { contacts: contacts.sort((a, b) => a.name.localeCompare(b.name)) });
+});
+route('GET', /^\/api\/stores\/([^/]+)\/contacts\.csv$/, (req, res, m) => {
+  if (!requireStore(req, res, m[1])) return;
+  const rows = [['nome', 'whatsapp', 'nascimento', 'consentimento', 'cadastro']];
+  db.contacts.filter(c => c.storeId === m[1]).forEach(c => rows.push([c.name, c.phone, c.birthDate, c.consent ? 'sim' : 'nao', c.createdAt]));
+  const csv = rows.map(r => r.map(v => '"' + String(v).replaceAll('"', '""') + '"').join(';')).join('\n');
+  send(res, 200, '\ufeff' + csv, 'text/csv; charset=utf-8');
+});
+route('PUT', /^\/api\/stores\/([^/]+)\/settings$/, async (req, res, m) => {
+  if (!requireStore(req, res, m[1])) return;
+  const store = db.stores.find(s => s.id === m[1]);
+  const b = await bodyJson(req);
+  for (const k of ['name', 'logoUrl', 'color', 'welcome', 'birthdayCoupon', 'birthdayMessage', 'promoMessage'])
+    if (typeof b[k] === 'string') store[k] = b[k].slice(0, 1000);
+  if (b.whatsappApi) {
+    for (const k of ['phoneNumberId', 'templateName', 'language'])
+      if (typeof b.whatsappApi[k] === 'string') store.whatsappApi[k] = b.whatsappApi[k].slice(0, 200);
+    if (typeof b.whatsappApi.token === 'string' && b.whatsappApi.token) store.whatsappApi.token = b.whatsappApi.token;
+  }
+  if (b.regenerateToken) store.captiveToken = crypto.randomBytes(18).toString('hex');
+  save();
+  send(res, 200, { store: publicStore(store) });
+});
+route('POST', /^\/api\/stores\/([^/]+)\/campaigns$/, async (req, res, m) => {
+  if (!requireStore(req, res, m[1])) return;
+  const store = db.stores.find(s => s.id === m[1]);
+  const b = await bodyJson(req);
+  const type = ['PROMO', 'BIRTHDAY', 'INFO'].includes(b.type) ? b.type : 'PROMO';
+  let recipients = db.contacts.filter(c => c.storeId === store.id && c.consent);
+  if (type === 'BIRTHDAY') recipients = recipients.filter(c => isBirthday(c.birthDate));
+  if (Array.isArray(b.contactIds) && b.contactIds.length) recipients = recipients.filter(c => b.contactIds.includes(c.id));
+  const template = b.message || (type === 'BIRTHDAY' ? store.birthdayMessage : store.promoMessage);
+  const campaign = {
+    id: id('cmp'), storeId: store.id, type, title: b.title || (type === 'BIRTHDAY' ? 'Aniversariantes do dia' : 'Promoção'),
+    message: template, createdAt: now(), status: 'READY',
+    recipients: recipients.map(c => ({
+      contactId: c.id, name: c.name, phone: c.phone, text: renderMsg(template, c, store),
+      waLink: 'https://wa.me/' + c.phone + '?text=' + encodeURIComponent(renderMsg(template, c, store)),
+      sentAt: null, channel: null,
+    })),
+  };
+  db.campaigns.push(campaign); audit('campaign.create', campaign.title); save();
+  send(res, 201, { campaign });
+});
+route('GET', /^\/api\/stores\/([^/]+)\/campaigns$/, (req, res, m) => {
+  if (!requireStore(req, res, m[1])) return;
+  send(res, 200, { campaigns: db.campaigns.filter(c => c.storeId === m[1]).sort((a, b) => b.createdAt.localeCompare(a.createdAt)) });
+});
+route('POST', /^\/api\/stores\/([^/]+)\/campaigns\/([^/]+)\/mark-sent$/, async (req, res, m) => {
+  if (!requireStore(req, res, m[1])) return;
+  const campaign = db.campaigns.find(c => c.id === m[2] && c.storeId === m[1]);
+  if (!campaign) return send(res, 404, { error: 'Campanha não encontrada.' });
+  const b = await bodyJson(req);
+  campaign.recipients.forEach(r => { if (!b.contactId || r.contactId === b.contactId) { r.sentAt = now(); r.channel = 'wa.me'; } });
+  campaign.status = campaign.recipients.every(r => r.sentAt) ? 'SENT' : 'PARTIAL';
+  save();
+  send(res, 200, { campaign });
+});
+// Envio pela API oficial (só se a loja configurou token/número/template próprios)
+route('POST', /^\/api\/stores\/([^/]+)\/campaigns\/([^/]+)\/send-api$/, async (req, res, m) => {
+  if (!requireStore(req, res, m[1])) return;
+  const store = db.stores.find(s => s.id === m[1]);
+  const campaign = db.campaigns.find(c => c.id === m[2] && c.storeId === m[1]);
+  if (!campaign) return send(res, 404, { error: 'Campanha não encontrada.' });
+  const cfg = store.whatsappApi;
+  if (!cfg.phoneNumberId || !cfg.token || !cfg.templateName)
+    return send(res, 400, { error: 'API oficial do WhatsApp não configurada. Configure número, token e template aprovados, ou use o envio assistido.' });
+  let sent = 0; const errors = [];
+  for (const r of campaign.recipients.filter(x => !x.sentAt)) {
+    try {
+      const resp = await fetch(`https://graph.facebook.com/v21.0/${cfg.phoneNumberId}/messages`, {
+        method: 'POST',
+        headers: { Authorization: 'Bearer ' + cfg.token, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ messaging_product: 'whatsapp', to: r.phone, type: 'template',
+          template: { name: cfg.templateName, language: { code: cfg.language || 'pt_BR' },
+            components: [{ type: 'body', parameters: [{ type: 'text', text: r.name.split(' ')[0] }, { type: 'text', text: store.name }] }] } }),
+      });
+      if (!resp.ok) throw new Error('HTTP ' + resp.status);
+      r.sentAt = now(); r.channel = 'whatsapp-api'; sent++;
+    } catch (e) { errors.push({ phone: r.phone, error: String(e.message || e) }); }
+  }
+  campaign.status = campaign.recipients.every(r => r.sentAt) ? 'SENT' : 'PARTIAL';
+  save();
+  send(res, 200, { sent, errors, campaign });
+});
+
+const MIME = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript', '.css': 'text/css', '.svg': 'image/svg+xml', '.png': 'image/png', '.webmanifest': 'application/manifest+json' };
+async function handler(req, res) {
+  const url = new URL(req.url, 'http://localhost');
+  const __route = url.searchParams.get('__route');
+  if (__route) { const q = url.searchParams; q.delete('__route'); url.pathname = __route; }
+  try {
+    await ensureDb();
+    for (const r of routes) {
+      if (r.method !== req.method) continue;
+      const m = url.pathname.match(r.pattern);
+      if (m) { await r.fn(req, res, m, url); if (pendingSave) { await pendingSave; pendingSave = null; } return; }
+    }
+    if (url.pathname.startsWith('/api/')) return send(res, 404, { error: 'Rota não encontrada.' });
+    // SPA: /, /c/<token>, /descadastrar/<token>
+    const file = url.pathname === '/app.js' ? 'app.js' : url.pathname === '/styles.css' ? 'styles.css' : 'index.html';
+    const full = path.join(ROOT, 'public', file);
+    res.writeHead(200, { 'Content-Type': MIME[path.extname(full)] || 'text/plain' });
+    res.end(fs.readFileSync(full));
+    if (pendingSave) { await pendingSave; pendingSave = null; }
+  } catch (e) {
+    console.error(e);
+    if (!res.headersSent) send(res, 500, { error: 'Erro interno.' });
+  }
+}
+const server = http.createServer(handler);
+if (process.env.HOTSPOT_NO_LISTEN !== '1') {
+  server.listen(PORT, () => console.log(`Hotspot Wi-Fi em http://localhost:${PORT}`));
+}
+export { server, handler, validPhone, validBirth, isBirthday };
+export default handler;

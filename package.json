@@ -1,0 +1,1 @@
+{"name":"hotspot-wifi-herculano-gestor","private":true,"scripts":{"start":"node server.mjs","test":"node tests/hotspot.test.mjs"},"type":"module","version":"1.0.0","dependencies":{"pg":"^8.23.1","qrcode":"^1.5.4"}}
