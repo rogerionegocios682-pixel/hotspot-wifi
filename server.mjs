@@ -146,9 +146,11 @@ function validateImages(input) {
   return out;
 }
 const campaignPublicImages = (c) => (c.images || []).map((im, i) => ({ id: im.id, name: im.name, url: `/api/campaign-image/${c.id}/${i}` }));
+const welcomeCampaign = (storeId) => [...db.campaigns].reverse().find(x => x.storeId === storeId && x.welcome && x.type !== 'BIRTHDAY') || null;
 const latestBanner = (storeId) => {
-  const c = [...db.campaigns].reverse().find(x => x.storeId === storeId && x.images?.length && x.type !== 'BIRTHDAY');
-  return c ? { title: c.title, images: campaignPublicImages(c) } : null;
+  const c = welcomeCampaign(storeId)?.images?.length ? welcomeCampaign(storeId)
+    : [...db.campaigns].reverse().find(x => x.storeId === storeId && x.images?.length && x.type !== 'BIRTHDAY');
+  return c ? { title: c.title, message: c.message || '', welcome: Boolean(c.welcome), images: campaignPublicImages(c) } : null;
 };
 const campaignView = (c) => ({ ...c, images: campaignPublicImages(c) });
 const originOf = (req) => {
@@ -165,11 +167,13 @@ function syncCampaignRecipients(req, store, campaign) {
   const previous = new Map(campaign.recipients.map(r => [r.contactId, r]));
   const current = consented.map(c => {
     const old = previous.get(c.id);
-    let text = renderMsg(campaign.message || store.promoMessage, c, store);
+    const shareText = renderMsg(campaign.message || store.promoMessage, c, store);
+    let text = shareText;
     if (imgUrls.length) text += '\n\n' + (imgUrls.length > 1 ? 'Veja as imagens da promoção:\n' + imgUrls.join('\n') : 'Veja a imagem da promoção: ' + imgUrls[0]);
-    return { contactId: c.id, name: c.name, phone: c.phone, text,
+    return { contactId: c.id, name: c.name, phone: c.phone, text, shareText, imageUrls: imgUrls,
       waLink: 'https://wa.me/' + c.phone + '?text=' + encodeURIComponent(text),
-      sentAt: old?.sentAt || null, channel: old?.channel || null };
+      sentAt: old?.sentAt || null, channel: old?.channel || null,
+      autoStatus: old?.autoStatus || null, autoError: old?.autoError || null, queuedAt: old?.queuedAt || null };
   });
   const sentHistory = campaign.recipients.filter(r => r.sentAt && !consented.some(c => c.id === r.contactId));
   campaign.recipients = [...current, ...sentHistory];
@@ -177,26 +181,77 @@ function syncCampaignRecipients(req, store, campaign) {
   campaign.status = pending === 0 && current.length ? 'SENT' : current.some(r => r.sentAt) ? 'PARTIAL' : 'READY';
   return { consented: consented.length, pending };
 }
-async function dispatchCampaignApi(store, campaign) {
+async function sendWhatsAppTemplate(req, store, campaign, recipient) {
+  const cfg = store.whatsappApi;
+  const components = [];
+  const imageUrl = campaign.images?.length ? originOf(req) + campaignPublicImages(campaign)[0].url : null;
+  // Template aprovado precisa ter cabeçalho de imagem para receber a foto de verdade.
+  if (imageUrl && cfg.templateImage !== false)
+    components.push({ type: 'header', parameters: [{ type: 'image', image: { link: imageUrl } }] });
+  components.push({ type: 'body', parameters: [
+    { type: 'text', text: recipient.name.split(' ')[0] },
+    { type: 'text', text: store.name },
+    { type: 'text', text: campaign.title || 'Promoção' },
+  ] });
+  const base = (process.env.WHATSAPP_GRAPH_BASE || 'https://graph.facebook.com/v21.0').replace(/\/$/, '');
+  const resp = await fetch(`${base}/${cfg.phoneNumberId}/messages`, {
+    method: 'POST',
+    headers: { Authorization: 'Bearer ' + cfg.token, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ messaging_product: 'whatsapp', to: recipient.phone, type: 'template',
+      template: { name: cfg.templateName, language: { code: cfg.language || 'pt_BR' }, components } }),
+  });
+  if (!resp.ok) {
+    let detail = '';
+    try { detail = (await resp.json())?.error?.message || ''; } catch {}
+    throw new Error('HTTP ' + resp.status + (detail ? ': ' + detail.slice(0, 200) : ''));
+  }
+  return resp.json().catch(() => ({}));
+}
+async function dispatchCampaignApi(req, store, campaign) {
   const cfg = store.whatsappApi;
   let sent = 0; const errors = [];
   for (const r of campaign.recipients.filter(x => !x.sentAt)) {
     try {
-      const resp = await fetch(`https://graph.facebook.com/v21.0/${cfg.phoneNumberId}/messages`, {
-        method: 'POST',
-        headers: { Authorization: 'Bearer ' + cfg.token, 'Content-Type': 'application/json' },
-        body: JSON.stringify({ messaging_product: 'whatsapp', to: r.phone, type: 'template',
-          template: { name: cfg.templateName, language: { code: cfg.language || 'pt_BR' },
-            components: [{ type: 'body', parameters: [{ type: 'text', text: r.name.split(' ')[0] }, { type: 'text', text: store.name }] }] } }),
-      });
-      if (!resp.ok) throw new Error('HTTP ' + resp.status);
-      r.sentAt = now(); r.channel = 'whatsapp-api'; sent++;
-    } catch (e) { errors.push({ phone: r.phone, error: String(e.message || e) }); }
+      await sendWhatsAppTemplate(req, store, campaign, r);
+      r.sentAt = now(); r.channel = 'whatsapp-api'; r.autoStatus = 'sent'; r.autoError = null; sent++;
+    } catch (e) { r.autoStatus = 'error'; r.autoError = String(e.message || e); errors.push({ phone: r.phone, error: r.autoError }); }
   }
   campaign.status = campaign.recipients.filter(x => !x.sentAt).length === 0 && campaign.recipients.length ? 'SENT' : 'PARTIAL';
   return { sent, errors };
 }
 const whatsappApiConfigured = (store) => Boolean(store.whatsappApi?.phoneNumberId && store.whatsappApi?.token && store.whatsappApi?.templateName);
+// Promoção de boas-vindas: ao cadastrar/conectar, entra na campanha ativa.
+// Com API oficial configurada, dispara template com imagem+texto na hora; sem API,
+// fica em fila assistida no painel (nunca promete automático sem a Meta ligada).
+async function triggerWelcome(req, store, contact) {
+  const campaign = welcomeCampaign(store.id);
+  if (!campaign || !contact.consent) return null;
+  campaign.deliveries = campaign.deliveries || [];
+  syncCampaignRecipients(req, store, campaign);
+  let recipient = campaign.recipients.find(r => r.contactId === contact.id);
+  if (!recipient) return null;
+  // Cada conexão gera uma entrega; reabre a fila assistida se já tinha sido enviada antes.
+  recipient.sentAt = null; recipient.channel = null; recipient.queuedAt = now();
+  const delivery = { id: id('ent'), contactId: contact.id, name: contact.name, phone: contact.phone, at: now(), status: 'queued', channel: 'assisted-queue', error: null };
+  if (whatsappApiConfigured(store)) {
+    try {
+      await sendWhatsAppTemplate(req, store, campaign, recipient);
+      recipient.sentAt = now(); recipient.channel = 'whatsapp-api-auto'; recipient.autoStatus = 'sent'; recipient.autoError = null;
+      delivery.status = 'sent'; delivery.channel = 'whatsapp-api-auto';
+    } catch (e) {
+      recipient.autoStatus = 'error'; recipient.autoError = String(e.message || e);
+      delivery.status = 'error'; delivery.channel = 'whatsapp-api-auto'; delivery.error = recipient.autoError;
+    }
+  } else {
+    recipient.autoStatus = 'queued-no-api'; recipient.autoError = null;
+  }
+  campaign.deliveries.push(delivery);
+  campaign.deliveries = campaign.deliveries.slice(-200);
+  campaign.status = campaign.recipients.filter(r => !r.sentAt).length ? (campaign.recipients.some(r => r.sentAt) ? 'PARTIAL' : 'READY') : 'SENT';
+  audit('welcome.' + delivery.status, store.name + ' -> ' + contact.phone);
+  return { campaignId: campaign.id, campaignTitle: campaign.title, status: delivery.status, channel: delivery.channel, error: delivery.error,
+    images: campaignPublicImages(campaign), message: recipient.shareText || recipient.text };
+}
 
 const routes = [];
 const route = (method, pattern, fn) => routes.push({ method, pattern, fn });
@@ -283,12 +338,14 @@ route('POST', /^\/api\/captive\/([^/]+)\/register$/, async (req, res, m) => {
     contact = { id: id('cto'), storeId: store.id, name: String(b.name).trim(), phone, birthDate: b.birthDate, consent: true, consentAt: now(), optOutAt: null, visits: 1, createdAt: now(), lastSeenAt: now() };
     db.contacts.push(contact);
   }
+  const welcome = await triggerWelcome(req, store, contact);
   save();
   const optOutToken = sign({ contactId: contact.id, purpose: 'optout' });
   send(res, 201, {
     message: 'Cadastro feito! Internet liberada. 🎉',
     birthdayToday: isBirthday(contact.birthDate),
     coupon: isBirthday(contact.birthDate) ? store.birthdayCoupon : null,
+    welcome,
     optOutUrl: '/descadastrar/' + optOutToken,
   });
 });
@@ -330,8 +387,9 @@ route('GET', /^\/api\/stores\/([^/]+)\/dashboard$/, (req, res, m) => {
   const month = contacts.filter(c => c.consent && Number(c.birthDate.split('-')[1]) === new Date().getMonth() + 1);
   send(res, 200, {
     store: { ...publicStore(store), status: store.status, birthdayMessage: store.birthdayMessage, promoMessage: store.promoMessage,
-      whatsappApi: { phoneNumberId: store.whatsappApi.phoneNumberId, templateName: store.whatsappApi.templateName, language: store.whatsappApi.language, tokenConfigured: Boolean(store.whatsappApi.token) } },
-    stats: { contacts: contacts.length, optedIn: contacts.filter(c => c.consent).length, birthdayToday: today.length, birthdayMonth: month.length, campaigns: db.campaigns.filter(c => c.storeId === store.id).length },
+      whatsappApi: { phoneNumberId: store.whatsappApi.phoneNumberId, templateName: store.whatsappApi.templateName, language: store.whatsappApi.language, templateImage: store.whatsappApi.templateImage !== false, tokenConfigured: Boolean(store.whatsappApi.token), configured: whatsappApiConfigured(store) },
+      welcomeCampaign: (() => { const w = welcomeCampaign(store.id); return w ? { id: w.id, title: w.title, images: campaignPublicImages(w), queued: w.recipients.filter(r => !r.sentAt).length } : null; })() },
+    stats: { contacts: contacts.length, optedIn: contacts.filter(c => c.consent).length, birthdayToday: today.length, birthdayMonth: month.length, campaigns: db.campaigns.filter(c => c.storeId === store.id).length, welcomeQueued: (welcomeCampaign(store.id)?.recipients.filter(r => !r.sentAt).length || 0) },
     birthdayToday: today,
   });
 });
@@ -363,6 +421,7 @@ route('PUT', /^\/api\/stores\/([^/]+)\/settings$/, async (req, res, m) => {
     for (const k of ['phoneNumberId', 'templateName', 'language'])
       if (typeof b.whatsappApi[k] === 'string') store.whatsappApi[k] = b.whatsappApi[k].slice(0, 200);
     if (typeof b.whatsappApi.token === 'string' && b.whatsappApi.token) store.whatsappApi.token = b.whatsappApi.token;
+    if (typeof b.whatsappApi.templateImage === 'boolean') store.whatsappApi.templateImage = b.whatsappApi.templateImage;
   }
   if (b.regenerateToken) store.captiveToken = crypto.randomBytes(18).toString('hex');
   save();
@@ -381,14 +440,17 @@ route('POST', /^\/api\/stores\/([^/]+)\/campaigns$/, async (req, res, m) => {
   const template = b.message || (type === 'BIRTHDAY' ? store.birthdayMessage : store.promoMessage);
   const campaign = {
     id: id('cmp'), storeId: store.id, type, title: b.title || (type === 'BIRTHDAY' ? 'Aniversariantes do dia' : 'Promoção'),
-    message: template, images, createdAt: now(), status: 'READY',
+    message: template, images, createdAt: now(), status: 'READY', deliveries: [],
+    welcome: Boolean(b.welcome) && type !== 'BIRTHDAY',
     recipients: recipients.map(c => {
       const baseText = renderMsg(template, c, store);
-      return { contactId: c.id, name: c.name, phone: c.phone, text: baseText, waLink: '', sentAt: null, channel: null };
+      return { contactId: c.id, name: c.name, phone: c.phone, text: baseText, shareText: baseText, imageUrls: [], waLink: '', sentAt: null, channel: null, autoStatus: null, autoError: null, queuedAt: null };
     }),
   };
+  if (campaign.welcome) db.campaigns.filter(c => c.storeId === store.id).forEach(c => c.welcome = false);
   const imgUrls = campaignPublicImages(campaign).map(im => originOf(req) + im.url);
   campaign.recipients.forEach(r => {
+    r.imageUrls = imgUrls;
     if (imgUrls.length) r.text += '\n\n' + (imgUrls.length > 1 ? 'Veja as imagens da promoção:\n' + imgUrls.join('\n') : 'Veja a imagem da promoção: ' + imgUrls[0]);
     r.waLink = 'https://wa.me/' + r.phone + '?text=' + encodeURIComponent(r.text);
   });
@@ -399,6 +461,18 @@ route('GET', /^\/api\/stores\/([^/]+)\/campaigns$/, (req, res, m) => {
   if (!requireStore(req, res, m[1])) return;
   send(res, 200, { campaigns: db.campaigns.filter(c => c.storeId === m[1]).sort((a, b) => b.createdAt.localeCompare(a.createdAt)).map(campaignView) });
 });
+route('POST', /^\/api\/stores\/([^/]+)\/campaigns\/([^/]+)\/welcome$/, async (req, res, m) => {
+  if (!requireStore(req, res, m[1])) return;
+  const campaign = db.campaigns.find(c => c.id === m[2] && c.storeId === m[1]);
+  if (!campaign) return send(res, 404, { error: 'Campanha não encontrada nesta loja.' });
+  if (campaign.type === 'BIRTHDAY') return send(res, 400, { error: 'Campanha de aniversário não pode ser a promoção de boas-vindas.' });
+  const b = await bodyJson(req);
+  const active = b.active !== false;
+  if (active) db.campaigns.filter(c => c.storeId === m[1]).forEach(c => c.welcome = false);
+  campaign.welcome = active;
+  audit('campaign.welcome.' + (active ? 'on' : 'off'), campaign.title); save();
+  send(res, 200, { campaign: campaignView(campaign) });
+});
 route('POST', /^\/api\/stores\/([^/]+)\/campaigns\/([^/]+)\/mark-sent$/, async (req, res, m) => {
   if (!requireStore(req, res, m[1])) return;
   const campaign = db.campaigns.find(c => c.id === m[2] && c.storeId === m[1]);
@@ -406,7 +480,7 @@ route('POST', /^\/api\/stores\/([^/]+)\/campaigns\/([^/]+)\/mark-sent$/, async (
   const b = await bodyJson(req);
   const store = db.stores.find(s => s.id === m[1]);
   syncCampaignRecipients(req, store, campaign);
-  campaign.recipients.forEach(r => { if (!b.contactId || r.contactId === b.contactId) { if (!r.sentAt) { r.sentAt = now(); r.channel = 'wa.me'; } } });
+  campaign.recipients.forEach(r => { if (!b.contactId || r.contactId === b.contactId) { if (!r.sentAt) { r.sentAt = now(); r.channel = b.channel === 'share-image' ? 'share-image' : 'wa.me'; r.autoStatus = 'sent'; } } });
   campaign.status = campaign.recipients.filter(r => !r.sentAt).length === 0 && campaign.recipients.length ? 'SENT' : 'PARTIAL';
   save();
   send(res, 200, { campaign: campaignView(campaign) });
@@ -423,7 +497,7 @@ route('POST', /^\/api\/stores\/([^/]+)\/campaigns\/([^/]+)\/dispatch-all$/, asyn
   const { consented, pending } = syncCampaignRecipients(req, store, campaign);
   if (!consented) { save(); return send(res, 400, { error: 'Nenhum contato aceita promoções no momento.' }); }
   if (whatsappApiConfigured(store)) {
-    const { sent, errors } = await dispatchCampaignApi(store, campaign);
+    const { sent, errors } = await dispatchCampaignApi(req, store, campaign);
     audit('campaign.dispatch-all.api', campaign.title + ' sent=' + sent);
     save();
     return send(res, 200, { mode: 'api', consented, pending: campaign.recipients.filter(r => !r.sentAt).length, sent, errors, campaign: campaignView(campaign) });
@@ -441,7 +515,7 @@ route('POST', /^\/api\/stores\/([^/]+)\/campaigns\/([^/]+)\/send-api$/, async (r
   if (!whatsappApiConfigured(store))
     return send(res, 400, { error: 'API oficial do WhatsApp não configurada. Configure número, token e template aprovados, ou use o envio assistido.' });
   syncCampaignRecipients(req, store, campaign);
-  const { sent, errors } = await dispatchCampaignApi(store, campaign);
+  const { sent, errors } = await dispatchCampaignApi(req, store, campaign);
   save();
   send(res, 200, { sent, errors, campaign: campaignView(campaign) });
 });

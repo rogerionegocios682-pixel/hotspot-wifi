@@ -16,6 +16,46 @@ const maskPhone = (v) => {
 };
 const fmtPhone = (p) => p && p.length === 13 ? `(${p.slice(2,4)}) ${p.slice(4,9)}-${p.slice(9)}` : p;
 const fmtDate = (s) => s ? s.split('-').reverse().join('/') : '';
+// Envio assistido com a imagem de verdade: usa o compartilhamento nativo do aparelho
+// (Web Share API com arquivo). O usuário escolhe WhatsApp e o contato na folha do
+// sistema — o navegador não permite pré-selecionar o destinatário com anexo.
+// Sem suporte, cai para wa.me com link da imagem.
+async function sharePromotion(recipient, campaign) {
+  const text = recipient.shareText || String(recipient.text || '').replace(/\n\nVeja as? imagens? da promoção:[\s\S]*$/, '');
+  const urls = recipient.imageUrls?.length ? recipient.imageUrls : (campaign?.images || []).map(im => im.url);
+  if (urls.length && navigator.share && navigator.canShare) {
+    try {
+      const files = [];
+      for (const [i, url] of urls.entries()) {
+        const blob = await (await fetch(url)).blob();
+        const ext = (blob.type.split('/')[1] || 'jpg').replace('jpeg', 'jpg');
+        files.push(new File([blob], `promocao-${i + 1}.${ext}`, { type: blob.type || 'image/jpeg' }));
+      }
+      if (navigator.canShare({ files })) {
+        await navigator.share({ files, text, title: campaign?.title || 'Promoção' });
+        return 'shared';
+      }
+    } catch (e) {
+      if (e.name === 'AbortError') return 'cancelled';
+      // qualquer outra falha cai para o link abaixo
+    }
+  }
+  window.open(recipient.waLink, '_blank');
+  return 'link';
+}
+const shareButton = (cmp, r) => `<button class="btn whats" data-share="${esc(cmp.id)}:${esc(r.contactId)}">${(r.imageUrls?.length || cmp.images?.length) ? 'Enviar imagem no WhatsApp' : 'Enviar no WhatsApp'}</button>`;
+function bindShareButtons(root, campaignsById) {
+  root.querySelectorAll('[data-share]').forEach(b => b.onclick = async () => {
+    const [cid, contactId] = b.dataset.share.split(':');
+    const cmp = campaignsById[cid];
+    const r = cmp?.recipients.find(x => x.contactId === contactId);
+    if (!r) return;
+    b.disabled = true;
+    const how = await sharePromotion(r, cmp);
+    b.disabled = false;
+    if (how === 'shared') alert('Imagem compartilhada. Se enviou no WhatsApp, toque em Marcar enviado.');
+  });
+}
 
 // ---------- Página cativa ----------
 async function captive(captiveToken) {
@@ -53,6 +93,12 @@ async function captive(captiveToken) {
       app.innerHTML = `<div class="center"><div class="card" style="text-align:center">
         <h1>🎉 ${esc(r.message)}</h1>
         ${r.birthdayToday && r.coupon ? `<div class="ok">Feliz aniversário! Seu cupom: <strong>${esc(r.coupon)}</strong></div>` : ''}
+        ${r.welcome ? `<div class="banner"><strong>${esc(r.welcome.campaignTitle)}</strong>
+          ${(r.welcome.images || []).map(im => `<img src="${esc(im.url)}" alt="${esc(r.welcome.campaignTitle)}">`).join('')}
+          <p>${esc(r.welcome.message || '')}</p>
+          <p class="muted">${r.welcome.status === 'sent'
+            ? '📲 Enviamos a imagem e o texto desta promoção para o seu WhatsApp.'
+            : '📲 Esta promoção ficou registrada para a loja te enviar pelo WhatsApp.'}</p></div>` : ''}
         <p class="muted">Você já pode navegar. Fique de olho no WhatsApp: promoções e surpresas de aniversário chegam por lá.</p>
         ${mikrotik ? `<a class="btn block" href="${esc(mikrotik)}?dst=${encodeURIComponent(redirect || 'https://www.google.com')}">Liberar internet</a>` : ''}
         <p><a href="${esc(r.optOutUrl)}">Não quero receber promoções</a></p>
@@ -144,6 +190,14 @@ async function panel() {
       ${[['Contatos captados',dash.stats.contacts],['Aceitam promoções',dash.stats.optedIn],['Aniversariantes hoje',dash.stats.birthdayToday],['Aniversariantes do mês',dash.stats.birthdayMonth],['Campanhas',dash.stats.campaigns]]
         .map(([l,v]) => `<div class="card"><div class="stat">${v}</div><div class="muted">${l}</div></div>`).join('')}
       </div>
+      <div class="card"><h2>📲 Promoção automática para novos cadastros</h2>
+      ${store.welcomeCampaign
+        ? `<p><strong>${esc(store.welcomeCampaign.title)}</strong> é a promoção de boas-vindas ativa.${store.welcomeCampaign.queued ? ` ${store.welcomeCampaign.queued} envio(s) aguardando na fila.` : ''}</p>
+           ${store.whatsappApi.configured
+             ? '<p class="muted">API oficial do WhatsApp ligada: quem se cadastrar recebe imagem + texto automaticamente pelo template aprovado.</p>'
+             : '<p class="muted">⚠️ API oficial do WhatsApp ainda não ligada: quem se cadastrar entra na fila da campanha para envio assistido com a imagem. Para automático de verdade, configure em Configurações (Meta Business, número dedicado e template aprovado com cabeçalho de imagem).</p>'}`
+        : '<p class="muted">Nenhuma campanha marcada como boas-vindas. Crie uma campanha com banner e marque “Promoção de boas-vindas para novos cadastros”, ou ative numa campanha existente.</p>'}
+      </div>
       <div class="card"><h2>Link do hotspot da loja</h2>
       <p class="muted">Configure este endereço no roteador (página cativa) ou compartilhe para testar:</p>
       <input readonly value="${esc(captiveUrl)}" onclick="this.select()">
@@ -227,10 +281,12 @@ async function panel() {
       dispatchQueue.innerHTML = pending.length
         ? `<h3>Fila de envio assistido — ${sentCount} enviado(s), ${pending.length} aguardando</h3>
            <p class="muted">Abra o WhatsApp de cada contato, confirme o envio lá e toque em Marcar enviado. Um por vez, para não bloquear o número.</p>
-           ${pending.map(r => `<p>${esc(r.name)} · ${esc(fmtPhone(r.phone))}
-             <a class="btn whats" target="_blank" href="${esc(r.waLink)}">Enviar no WhatsApp</a>
-             <button class="btn secondary" data-dispatch-sent="${esc(r.contactId)}">Marcar enviado</button></p>`).join('')}`
+           ${pending.map(r => `<p>${esc(r.name)} · ${esc(fmtPhone(r.phone))} ${r.autoStatus === 'queued-no-api' ? '· novo cadastro aguardando' : ''} ${r.autoError ? '· erro API: ' + esc(r.autoError) : ''}
+             ${shareButton(cmp, r)}
+             <button class="btn secondary" data-dispatch-sent="${esc(r.contactId)}">Marcar enviado</button></p>`).join('')}
+           <p class="muted">Com imagem, o botão abre o compartilhamento do aparelho: escolha WhatsApp e o contato para anexar a foto de verdade. Sem suporte, abre o wa.me com link.</p>`
         : `<div class="ok">Todos os contatos que aceitam promoções já receberam esta campanha. ✅</div>`;
+      bindShareButtons(dispatchQueue, { [cmp.id]: cmp });
       dispatchQueue.querySelectorAll('[data-dispatch-sent]').forEach(b => b.onclick = async () => {
         b.disabled = true;
         try {
@@ -273,7 +329,9 @@ async function panel() {
       <textarea id="message" rows="4">${esc(isBday ? store.birthdayMessage : store.promoMessage)}</textarea>
       <label>Banner / imagens da campanha (opcional, até 3)</label>
       <input id="images" type="file" accept="image/png,image/jpeg,image/webp" multiple>
-      <p class="muted">PNG, JPG ou WebP. A imagem é reduzida automaticamente, aparece no histórico, na página do cliente e o link vai junto na mensagem do WhatsApp.</p>
+      <p class="muted">PNG, JPG ou WebP. A imagem é reduzida automaticamente, aparece no histórico e na página do cliente. No envio assistido, o botão compartilha a imagem de verdade pelo aparelho; sem suporte, vai o link.</p>
+      ${isBday ? '' : `<label class="check"><input type="checkbox" id="welcome">
+        <span><strong>Promoção de boas-vindas para novos cadastros</strong> — quem preencher e conectar recebe esta imagem + texto. Automático só com API oficial do WhatsApp ligada; sem API, entra na fila assistida.</span></label>`}
       <div id="preview" class="preview"></div>
       <div id="msg"></div>
       <button class="btn block" id="create">${isBday ? 'Gerar fila de aniversariantes de hoje' : 'Criar campanha para quem aceita promoções'}</button>
@@ -294,19 +352,27 @@ async function panel() {
       e.target.value = '';
     };
     document.getElementById('create').onclick = async () => {
-      try { await createCampaign(u.storeId, isBday ? 'BIRTHDAY' : 'PROMO', document.getElementById('title').value, document.getElementById('message').value, campaignImages); panel(); }
+      try { await createCampaign(u.storeId, isBday ? 'BIRTHDAY' : 'PROMO', document.getElementById('title').value, document.getElementById('message').value, campaignImages, document.getElementById('welcome')?.checked); panel(); }
       catch (e) { document.getElementById('msg').innerHTML = `<div class="error">${esc(e.message)}</div>`; }
     };
     const { campaigns } = await api(`/api/stores/${u.storeId}/campaigns`);
     document.getElementById('history').innerHTML = campaigns.map(cmp => `<div class="card">
-      <h2>${esc(cmp.title)}</h2>
+      <h2>${esc(cmp.title)} ${cmp.welcome ? '📲 boas-vindas ativa' : ''}</h2>
+      ${cmp.type !== 'BIRTHDAY' ? `<p><button class="btn secondary" data-welcome="${cmp.id}:${cmp.welcome ? 'off' : 'on'}">${cmp.welcome ? 'Desativar boas-vindas' : 'Ativar como boas-vindas p/ novos cadastros'}</button></p>` : ''}
+      ${cmp.deliveries?.length ? `<p class="muted">Novos cadastros: ${cmp.deliveries.slice(-5).reverse().map(d => `${esc(d.name)} — ${d.status === 'sent' ? '✅ enviado automático' : d.status === 'error' ? '⚠️ erro API' : '⏳ na fila'}`).join(' · ')}</p>` : ''}
       ${cmp.images?.length ? `<div class="preview">${cmp.images.map(im => `<figure><img src="${esc(im.url)}" alt="${esc(im.name || cmp.title)}"></figure>`).join('')}</div>` : ''}
       <p class="muted">${new Date(cmp.createdAt).toLocaleString('pt-BR')} · ${cmp.recipients.length} destinatários · ${esc(cmp.status)}</p>
-      ${cmp.recipients.map(r => `<p>${esc(r.name)} · ${esc(fmtPhone(r.phone))} ${r.sentAt ? '✅ enviado' :
-        `<a class="btn whats" target="_blank" href="${esc(r.waLink)}">Enviar no WhatsApp</a>
-         <button class="btn secondary" data-sent="${cmp.id}:${r.contactId}">Marcar enviado</button>`}</p>`).join('') || '<p class="muted">Sem destinatários.</p>'}
+      ${cmp.recipients.map(r => `<p>${esc(r.name)} · ${esc(fmtPhone(r.phone))} ${r.sentAt ? '✅ enviado' + (r.channel === 'whatsapp-api-auto' ? ' automático' : '') :
+        `${shareButton(cmp, r)}
+         <button class="btn secondary" data-sent="${cmp.id}:${r.contactId}">Marcar enviado</button>
+         ${r.autoStatus === 'queued-no-api' ? '<span class="muted">novo cadastro aguardando (sem API oficial)</span>' : ''}${r.autoError ? `<span class="muted">erro API: ${esc(r.autoError)}</span>` : ''}`}</p>`).join('') || '<p class="muted">Sem destinatários.</p>'}
       ${store.whatsappApi.tokenConfigured && cmp.recipients.some(r => !r.sentAt) ? `<button class="btn" data-api="${cmp.id}">Disparar pela API oficial</button>` : ''}
       </div>`).join('') || '<div class="card muted">Nenhuma campanha ainda.</div>';
+    bindShareButtons(c, Object.fromEntries(campaigns.map(x => [x.id, x])));
+    c.querySelectorAll('[data-welcome]').forEach(b => b.onclick = async () => {
+      const [cid, mode] = b.dataset.welcome.split(':');
+      await api(`/api/stores/${u.storeId}/campaigns/${cid}/welcome`, { method: 'POST', body: JSON.stringify({ active: mode === 'on' }) }); panel();
+    });
     c.querySelectorAll('[data-sent]').forEach(b => b.onclick = async () => {
       const [cid, contactId] = b.dataset.sent.split(':');
       await api(`/api/stores/${u.storeId}/campaigns/${cid}/mark-sent`, { method: 'POST', body: JSON.stringify({ contactId }) }); panel();
@@ -327,10 +393,13 @@ async function panel() {
       <label>Mensagem de aniversário</label><textarea name="birthdayMessage" rows="3">${esc(store.birthdayMessage)}</textarea>
       <label>Mensagem de promoção</label><textarea name="promoMessage" rows="3">${esc(store.promoMessage)}</textarea>
       <h2 style="margin-top:22px">API oficial do WhatsApp Business (opcional)</h2>
-      <p class="muted">Para disparo automático em massa. Exige conta Meta Business, número dedicado e template aprovado. Sem isso, use o envio assistido.</p>
+      <p class="muted">Para a promoção chegar <strong>automaticamente com imagem + texto</strong> quando o cliente se cadastrar, e para disparo em massa. Falta ligar: 1) conta Meta Business verificada, 2) número dedicado na API oficial, 3) template de marketing aprovado <strong>com cabeçalho de imagem</strong> e variáveis nome/loja/campanha, 4) preencher os campos abaixo. Sem isso, novos cadastros ficam na fila assistida com a imagem.</p>
+      <div class="${store.whatsappApi.configured ? 'ok' : 'error'}">${store.whatsappApi.configured ? '✅ API oficial configurada: boas-vindas automática ligada.' : '⚠️ API oficial não configurada: automático desligado, fila assistida ativa.'}</div>
       <label>ID do número (Phone Number ID)</label><input name="phoneNumberId" value="${esc(store.whatsappApi.phoneNumberId)}">
       <label>Token de acesso ${store.whatsappApi.tokenConfigured ? '(já configurado; preencha só para trocar)' : ''}</label><input name="waToken" type="password">
       <label>Nome do template aprovado</label><input name="templateName" value="${esc(store.whatsappApi.templateName)}">
+      <label class="check"><input type="checkbox" name="templateImage" ${store.whatsappApi.templateImage ? 'checked' : ''}>
+        <span>Template tem cabeçalho de imagem (envia a foto da promoção, não só link)</span></label>
       <div id="msg"></div><button class="btn block">Salvar configurações</button></form>
       <p><button class="btn secondary" id="regen">Gerar novo link do hotspot</button></p></div>`;
     document.getElementById('f').addEventListener('submit', async (e) => {
@@ -338,7 +407,7 @@ async function panel() {
       const d = Object.fromEntries(new FormData(e.target));
       try {
         await api(`/api/stores/${u.storeId}/settings`, { method: 'PUT', body: JSON.stringify({ ...d,
-          whatsappApi: { phoneNumberId: d.phoneNumberId, templateName: d.templateName, token: d.waToken } }) });
+          whatsappApi: { phoneNumberId: d.phoneNumberId, templateName: d.templateName, token: d.waToken, templateImage: d.templateImage === 'on' } }) });
         document.getElementById('msg').innerHTML = '<div class="ok">Salvo.</div>';
       } catch (err) { document.getElementById('msg').innerHTML = `<div class="error">${esc(err.message)}</div>`; }
     });
@@ -348,8 +417,8 @@ async function panel() {
     };
   }
 }
-async function createCampaign(storeId, type, title, message, images = []) {
-  return api(`/api/stores/${storeId}/campaigns`, { method: 'POST', body: JSON.stringify({ type, title, message, images }) });
+async function createCampaign(storeId, type, title, message, images = [], welcome = false) {
+  return api(`/api/stores/${storeId}/campaigns`, { method: 'POST', body: JSON.stringify({ type, title, message, images, welcome }) });
 }
 async function compressImage(file) {
   if (!['image/png', 'image/jpeg', 'image/webp'].includes(file.type)) throw new Error('Envie imagem PNG, JPG ou WebP.');

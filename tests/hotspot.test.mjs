@@ -1,13 +1,25 @@
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import assert from 'node:assert';
+import http from 'node:http';
+
+// Mock da API oficial do WhatsApp (Meta): nenhum envio real nos testes.
+const waCalls = [];
+const waMock = http.createServer((req, res) => {
+  let body = '';
+  req.on('data', c => body += c);
+  req.on('end', () => { waCalls.push({ url: req.url, auth: req.headers.authorization, body: JSON.parse(body || '{}') });
+    res.writeHead(200, { 'Content-Type': 'application/json' }); res.end(JSON.stringify({ messages: [{ id: 'wamid.test' }] })); });
+});
+await new Promise(r => waMock.listen(0, '127.0.0.1', r));
+const waBase = `http://127.0.0.1:${waMock.address().port}/v21.0`;
 
 const PORT = 4199;
 const DATA = '/tmp/hotspot-test-data.json';
 fs.rmSync(DATA, { force: true });
 const proc = spawn('node', ['server.mjs'], {
   cwd: new URL('..', import.meta.url).pathname,
-  env: { ...process.env, PORT: String(PORT), HOTSPOT_DATA: DATA, HOTSPOT_SECRET: 'test-secret' },
+  env: { ...process.env, PORT: String(PORT), HOTSPOT_DATA: DATA, HOTSPOT_SECRET: 'test-secret', WHATSAPP_GRAPH_BASE: waBase },
   stdio: 'ignore',
 });
 const base = `http://localhost:${PORT}`;
@@ -116,6 +128,42 @@ try {
   const marked = await post(`/api/stores/${storeId}/campaigns/${withBanner.data.campaign.id}/mark-sent`, { contactId: bruno.contactId }, storeToken);
   ok('fila assistida marca enviado e sobra 1', marked.data.campaign.recipients.filter(r => !r.sentAt).length === 1 && marked.data.campaign.status === 'PARTIAL');
 
+  // Boas-vindas: campanha ativa para novos cadastros, sem API fica em fila
+  const welcomeCamp = await post(`/api/stores/${storeId}/campaigns`, { type: 'PROMO', title: 'Boas-vindas caipirinha', message: 'Olá, {nome}! Promo da {loja}: {cupom}', images: [{ name: 'banner.png', dataUrl: png1x1 }], welcome: true }, storeToken);
+  ok('campanha marcada como boas-vindas', welcomeCamp.status === 201 && welcomeCamp.data.campaign.welcome === true);
+  ok('destinatário traz texto limpo e imagem p/ compartilhar arquivo', welcomeCamp.data.campaign.recipients[0].shareText.includes('Promo da') && !welcomeCamp.data.campaign.recipients[0].shareText.includes('/api/campaign-image/') && welcomeCamp.data.campaign.recipients[0].imageUrls[0].includes('/api/campaign-image/'));
+  const diego = await post(`/api/captive/${captiveToken}/register`, { name: 'Diego Novo', whatsapp: '81955554444', birthDate: '1999-03-10', consent: true });
+  ok('novo cadastro sem API entra na fila de boas-vindas', diego.status === 201 && diego.data.welcome?.status === 'queued' && diego.data.welcome.images.length === 1);
+  let campsNow = await req(`/api/stores/${storeId}/campaigns`, {}, storeToken);
+  let welcomeNow = campsNow.data.campaigns.find(c => c.id === welcomeCamp.data.campaign.id);
+  ok('fila registra novo cadastro aguardando', welcomeNow.recipients.some(r => r.name === 'Diego Novo' && !r.sentAt && r.autoStatus === 'queued-no-api') && welcomeNow.deliveries.at(-1).status === 'queued');
+  const dashWelcome = await req(`/api/stores/${storeId}/dashboard`, {}, storeToken);
+  ok('painel mostra boas-vindas ativa e API desligada', dashWelcome.data.store.welcomeCampaign?.title === 'Boas-vindas caipirinha' && dashWelcome.data.store.whatsappApi.configured === false);
+
+  // Com API oficial configurada (mock): novo cadastro recebe template com imagem+texto
+  await req(`/api/stores/${storeId}/settings`, { method: 'PUT', body: JSON.stringify({ whatsappApi: { phoneNumberId: '123456', token: 'token-teste', templateName: 'promo_boas_vindas', templateImage: true } }) }, storeToken);
+  const elisa = await post(`/api/captive/${captiveToken}/register`, { name: 'Elisa Nova', whatsapp: '81944443333', birthDate: '2000-07-22', consent: true });
+  ok('novo cadastro com API recebe automático', elisa.status === 201 && elisa.data.welcome?.status === 'sent' && elisa.data.welcome.channel === 'whatsapp-api-auto');
+  const lastWa = waCalls.at(-1);
+  const header = lastWa.body.template.components.find(c => c.type === 'header');
+  ok('template leva imagem de verdade no cabeçalho', lastWa.url.includes('/123456/messages') && lastWa.body.to === '5581944443333' && header.parameters[0].type === 'image' && header.parameters[0].image.link.includes('/api/campaign-image/'));
+  campsNow = await req(`/api/stores/${storeId}/campaigns`, {}, storeToken);
+  welcomeNow = campsNow.data.campaigns.find(c => c.id === welcomeCamp.data.campaign.id);
+  ok('entrega automática registrada no painel', welcomeNow.deliveries.at(-1).status === 'sent' && welcomeNow.recipients.find(r => r.name === 'Elisa Nova').channel === 'whatsapp-api-auto');
+  // Retorno do mesmo cliente dispara de novo (cada conexão)
+  const elisaAgain = await post(`/api/captive/${captiveToken}/register`, { name: 'Elisa Nova', whatsapp: '81944443333', birthDate: '2000-07-22', consent: true });
+  ok('cada conexão dispara boas-vindas de novo', elisaAgain.data.welcome?.status === 'sent' && waCalls.length >= 2);
+  // Outra loja sem boas-vindas não dispara
+  const otherPub = await req('/api/master/stores', {}, master.data.token);
+  const otherTokenCaptive = otherPub.data.stores.find(x => x.id === other.id).token;
+  const fabio = await post(`/api/captive/${otherTokenCaptive}/register`, { name: 'Fabio', whatsapp: '81933332222', birthDate: '1992-01-01', consent: true });
+  ok('loja sem boas-vindas não dispara', fabio.status === 201 && fabio.data.welcome === null);
+  // Alternar boas-vindas pela campanha existente
+  const toggleOff = await post(`/api/stores/${storeId}/campaigns/${welcomeCamp.data.campaign.id}/welcome`, { active: false }, storeToken);
+  ok('desativar boas-vindas', toggleOff.data.campaign.welcome === false);
+  const appJs = fs.readFileSync(new URL('../public/app.js', import.meta.url), 'utf8');
+  ok('envio assistido usa Web Share com arquivo e fallback wa.me', appJs.includes('navigator.canShare({ files })') && appJs.includes('new File(') && appJs.includes('window.open(recipient.waLink'));
+
   // Exportação CSV
   const csvRes = await fetch(`${base}/api/stores/${storeId}/contacts.csv`, { headers: { Authorization: 'Bearer ' + storeToken } });
   const csv = await csvRes.text();
@@ -123,6 +171,6 @@ try {
 
   console.log(`\n${passed} testes passaram.`);
 } finally {
-  proc.kill();
+  proc.kill(); waMock.close();
   fs.rmSync(DATA, { force: true });
 }
