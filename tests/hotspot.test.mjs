@@ -99,6 +99,22 @@ try {
   ok('banner aparece na página do cliente', captiveBanner.data.banner?.title === 'Promo com banner');
   const otherCamps = await req(`/api/stores/${other.id}/campaigns`, {}, otherLogin.data.token);
   ok('banner isolado por loja', otherCamps.data.campaigns.length === 0);
+  const styles = fs.readFileSync(new URL('../public/styles.css', import.meta.url), 'utf8');
+  ok('banner inteiro sem corte (contain, proporção original)', /\.banner img,\.preview img\{[^}]*object-fit:contain/.test(styles) && /\.banner img,\.preview img\{[^}]*height:auto/.test(styles) && !/\.banner img,\.preview img\{[^}]*object-fit:cover/.test(styles));
+
+  // Disparar para todos os contatos que aceitam promoções (fila assistida sem API)
+  await post(`/api/captive/${captiveToken}/register`, { name: 'Carla Nova', whatsapp: '81966665555', birthDate: '1998-05-20', consent: true });
+  const dispatch = await post(`/api/stores/${storeId}/campaigns/${withBanner.data.campaign.id}/dispatch-all`, {}, storeToken);
+  const dispatchNames = dispatch.data.campaign.recipients.filter(r => !r.sentAt).map(r => r.name).sort();
+  ok('disparar para todos: fila assistida só quem aceita promoções', dispatch.status === 200 && dispatch.data.mode === 'assisted' && dispatch.data.pending === 2 && dispatchNames.join() === 'Bruno,Carla Nova');
+  ok('disparar para todos: mensagem leva banner', dispatch.data.campaign.recipients.every(r => decodeURIComponent(r.waLink).includes('/api/campaign-image/')));
+  const dispatchOther = await post(`/api/stores/${other.id}/campaigns/${withBanner.data.campaign.id}/dispatch-all`, {}, otherLogin.data.token);
+  ok('disparar para todos isolado por loja', dispatchOther.status === 404);
+  const dispatchBday = await post(`/api/stores/${storeId}/campaigns/${camp.data.campaign.id}/dispatch-all`, {}, storeToken);
+  ok('campanha de aniversário não dispara para todos', dispatchBday.status === 400);
+  const bruno = dispatch.data.campaign.recipients.find(r => r.name === 'Bruno');
+  const marked = await post(`/api/stores/${storeId}/campaigns/${withBanner.data.campaign.id}/mark-sent`, { contactId: bruno.contactId }, storeToken);
+  ok('fila assistida marca enviado e sobra 1', marked.data.campaign.recipients.filter(r => !r.sentAt).length === 1 && marked.data.campaign.status === 'PARTIAL');
 
   // Exportação CSV
   const csvRes = await fetch(`${base}/api/stores/${storeId}/contacts.csv`, { headers: { Authorization: 'Bearer ' + storeToken } });

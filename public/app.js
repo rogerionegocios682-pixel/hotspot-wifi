@@ -178,7 +178,17 @@ async function panel() {
     if (b) b.onclick = async () => { await createCampaign(u.storeId, 'BIRTHDAY'); currentTab = 'campanhas'; panel(); };
   }
   if (currentTab === 'contatos') {
-    c.innerHTML = `<div class="card"><h2>Contatos</h2>
+    c.innerHTML = `<div class="card"><h2>Disparar para todos os contatos</h2>
+      <p class="muted">Escolha uma campanha cadastrada (com banner, se tiver) e dispare para todos que aceitam promoções (${dash.stats.optedIn} contato(s)). Quem descadastrou fica fora.</p>
+      <label>Campanha</label><select id="dispatchCampaign"><option value="">Carregando campanhas…</option></select>
+      <div id="dispatchPreview"></div>
+      <div id="dispatchMsg"></div>
+      <button class="btn block whats" id="dispatchAll">Disparar promoções/campanha para todos os contatos</button>
+      <p class="muted">${store.whatsappApi.tokenConfigured
+        ? 'API oficial do WhatsApp configurada: o disparo é automático por template aprovado.'
+        : 'Sem API oficial, o envio é assistido em fila, contato a contato no WhatsApp, para não bloquear o número. Não é disparo em massa automático.'}</p>
+      <div id="dispatchQueue"></div></div>
+    <div class="card"><h2>Contatos</h2>
       <div style="display:flex;gap:8px;flex-wrap:wrap">
         <input id="q" placeholder="Buscar nome ou WhatsApp" style="flex:2">
         <select id="filter" style="flex:1"><option value="">Todos</option><option value="opted-in">Aceitam promoções</option>
@@ -200,6 +210,60 @@ async function panel() {
       const a = document.createElement('a'); a.href = URL.createObjectURL(await r.blob()); a.download = 'contatos-hotspot.csv'; a.click();
     };
     load();
+    // Disparar campanha cadastrada para todos que aceitam promoções
+    const dispatchSel = document.getElementById('dispatchCampaign');
+    const dispatchMsg = document.getElementById('dispatchMsg');
+    const dispatchQueue = document.getElementById('dispatchQueue');
+    let dispatchCampaigns = [];
+    const renderDispatchPreview = () => {
+      const cmp = dispatchCampaigns.find(x => x.id === dispatchSel.value);
+      document.getElementById('dispatchPreview').innerHTML = cmp
+        ? `${cmp.images?.length ? `<div class="preview">${cmp.images.map(im => `<figure><img src="${esc(im.url)}" alt="${esc(im.name || cmp.title)}"></figure>`).join('')}</div>` : ''}
+           <p class="muted">${esc(cmp.message || '')}</p>` : '';
+    };
+    const renderQueue = (cmp) => {
+      const pending = cmp.recipients.filter(r => !r.sentAt);
+      const sentCount = cmp.recipients.filter(r => r.sentAt).length;
+      dispatchQueue.innerHTML = pending.length
+        ? `<h3>Fila de envio assistido — ${sentCount} enviado(s), ${pending.length} aguardando</h3>
+           <p class="muted">Abra o WhatsApp de cada contato, confirme o envio lá e toque em Marcar enviado. Um por vez, para não bloquear o número.</p>
+           ${pending.map(r => `<p>${esc(r.name)} · ${esc(fmtPhone(r.phone))}
+             <a class="btn whats" target="_blank" href="${esc(r.waLink)}">Enviar no WhatsApp</a>
+             <button class="btn secondary" data-dispatch-sent="${esc(r.contactId)}">Marcar enviado</button></p>`).join('')}`
+        : `<div class="ok">Todos os contatos que aceitam promoções já receberam esta campanha. ✅</div>`;
+      dispatchQueue.querySelectorAll('[data-dispatch-sent]').forEach(b => b.onclick = async () => {
+        b.disabled = true;
+        try {
+          const r = await api(`/api/stores/${u.storeId}/campaigns/${cmp.id}/mark-sent`, { method: 'POST', body: JSON.stringify({ contactId: b.dataset.dispatchSent }) });
+          renderQueue(r.campaign);
+        } catch (e) { dispatchMsg.innerHTML = `<div class="error">${esc(e.message)}</div>`; b.disabled = false; }
+      });
+    };
+    api(`/api/stores/${u.storeId}/campaigns`).then(({ campaigns }) => {
+      dispatchCampaigns = campaigns.filter(x => x.type !== 'BIRTHDAY');
+      dispatchSel.innerHTML = dispatchCampaigns.length
+        ? dispatchCampaigns.map(x => `<option value="${esc(x.id)}">${esc(x.title)}${x.images?.length ? ' (com banner)' : ''}</option>`).join('')
+        : '<option value="">Nenhuma campanha cadastrada — crie na aba Campanhas</option>';
+      renderDispatchPreview();
+    }).catch(e => { dispatchMsg.innerHTML = `<div class="error">${esc(e.message)}</div>`; });
+    dispatchSel.onchange = renderDispatchPreview;
+    document.getElementById('dispatchAll').onclick = async () => {
+      const cmp = dispatchCampaigns.find(x => x.id === dispatchSel.value);
+      if (!cmp) { dispatchMsg.innerHTML = '<div class="error">Crie uma campanha na aba Campanhas primeiro.</div>'; return; }
+      if (!confirm(`Disparar "${cmp.title}" para todos os contatos que aceitam promoções?`)) return;
+      const btn = document.getElementById('dispatchAll'); btn.disabled = true;
+      try {
+        const r = await api(`/api/stores/${u.storeId}/campaigns/${cmp.id}/dispatch-all`, { method: 'POST', body: '{}' });
+        if (r.mode === 'api') {
+          dispatchMsg.innerHTML = `<div class="ok">Disparo pela API oficial: ${r.sent} enviado(s)${r.errors?.length ? ', ' + r.errors.length + ' erro(s)' : ''}. ${r.pending} aguardando.</div>`;
+          if (r.pending) renderQueue(r.campaign); else dispatchQueue.innerHTML = '';
+        } else {
+          dispatchMsg.innerHTML = `<div class="ok">Fila pronta: ${r.pending} contato(s) que aceitam promoções aguardando envio assistido.</div>`;
+          renderQueue(r.campaign);
+        }
+      } catch (e) { dispatchMsg.innerHTML = `<div class="error">${esc(e.message)}</div>`; }
+      btn.disabled = false;
+    };
   }
   if (currentTab === 'campanhas' || currentTab === 'aniversario') {
     const isBday = currentTab === 'aniversario';

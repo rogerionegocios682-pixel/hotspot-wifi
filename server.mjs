@@ -156,6 +156,47 @@ const originOf = (req) => {
   const proto = req.headers['x-forwarded-proto'] || (String(host).startsWith('localhost') ? 'http' : 'https');
   return proto + '://' + host;
 };
+// Destinatários sempre atualizados no disparo: entram todos os contatos da loja que
+// aceitam promoções agora; quem descadastrou sai da fila (histórico já enviado fica).
+function syncCampaignRecipients(req, store, campaign) {
+  let consented = db.contacts.filter(c => c.storeId === store.id && c.consent);
+  if (campaign.type === 'BIRTHDAY') consented = consented.filter(c => isBirthday(c.birthDate));
+  const imgUrls = campaignPublicImages(campaign).map(im => originOf(req) + im.url);
+  const previous = new Map(campaign.recipients.map(r => [r.contactId, r]));
+  const current = consented.map(c => {
+    const old = previous.get(c.id);
+    let text = renderMsg(campaign.message || store.promoMessage, c, store);
+    if (imgUrls.length) text += '\n\n' + (imgUrls.length > 1 ? 'Veja as imagens da promoção:\n' + imgUrls.join('\n') : 'Veja a imagem da promoção: ' + imgUrls[0]);
+    return { contactId: c.id, name: c.name, phone: c.phone, text,
+      waLink: 'https://wa.me/' + c.phone + '?text=' + encodeURIComponent(text),
+      sentAt: old?.sentAt || null, channel: old?.channel || null };
+  });
+  const sentHistory = campaign.recipients.filter(r => r.sentAt && !consented.some(c => c.id === r.contactId));
+  campaign.recipients = [...current, ...sentHistory];
+  const pending = current.filter(r => !r.sentAt).length;
+  campaign.status = pending === 0 && current.length ? 'SENT' : current.some(r => r.sentAt) ? 'PARTIAL' : 'READY';
+  return { consented: consented.length, pending };
+}
+async function dispatchCampaignApi(store, campaign) {
+  const cfg = store.whatsappApi;
+  let sent = 0; const errors = [];
+  for (const r of campaign.recipients.filter(x => !x.sentAt)) {
+    try {
+      const resp = await fetch(`https://graph.facebook.com/v21.0/${cfg.phoneNumberId}/messages`, {
+        method: 'POST',
+        headers: { Authorization: 'Bearer ' + cfg.token, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ messaging_product: 'whatsapp', to: r.phone, type: 'template',
+          template: { name: cfg.templateName, language: { code: cfg.language || 'pt_BR' },
+            components: [{ type: 'body', parameters: [{ type: 'text', text: r.name.split(' ')[0] }, { type: 'text', text: store.name }] }] } }),
+      });
+      if (!resp.ok) throw new Error('HTTP ' + resp.status);
+      r.sentAt = now(); r.channel = 'whatsapp-api'; sent++;
+    } catch (e) { errors.push({ phone: r.phone, error: String(e.message || e) }); }
+  }
+  campaign.status = campaign.recipients.filter(x => !x.sentAt).length === 0 && campaign.recipients.length ? 'SENT' : 'PARTIAL';
+  return { sent, errors };
+}
+const whatsappApiConfigured = (store) => Boolean(store.whatsappApi?.phoneNumberId && store.whatsappApi?.token && store.whatsappApi?.templateName);
 
 const routes = [];
 const route = (method, pattern, fn) => routes.push({ method, pattern, fn });
@@ -363,10 +404,33 @@ route('POST', /^\/api\/stores\/([^/]+)\/campaigns\/([^/]+)\/mark-sent$/, async (
   const campaign = db.campaigns.find(c => c.id === m[2] && c.storeId === m[1]);
   if (!campaign) return send(res, 404, { error: 'Campanha não encontrada.' });
   const b = await bodyJson(req);
-  campaign.recipients.forEach(r => { if (!b.contactId || r.contactId === b.contactId) { r.sentAt = now(); r.channel = 'wa.me'; } });
-  campaign.status = campaign.recipients.every(r => r.sentAt) ? 'SENT' : 'PARTIAL';
+  const store = db.stores.find(s => s.id === m[1]);
+  syncCampaignRecipients(req, store, campaign);
+  campaign.recipients.forEach(r => { if (!b.contactId || r.contactId === b.contactId) { if (!r.sentAt) { r.sentAt = now(); r.channel = 'wa.me'; } } });
+  campaign.status = campaign.recipients.filter(r => !r.sentAt).length === 0 && campaign.recipients.length ? 'SENT' : 'PARTIAL';
   save();
   send(res, 200, { campaign: campaignView(campaign) });
+});
+// Disparar campanha cadastrada para todos os contatos que aceitam promoções.
+// Com API oficial configurada: disparo automático por template. Sem API: devolve a
+// fila assistida (wa.me contato a contato), sem prometer envio em massa automático.
+route('POST', /^\/api\/stores\/([^/]+)\/campaigns\/([^/]+)\/dispatch-all$/, async (req, res, m) => {
+  if (!requireStore(req, res, m[1])) return;
+  const store = db.stores.find(s => s.id === m[1]);
+  const campaign = db.campaigns.find(c => c.id === m[2] && c.storeId === m[1]);
+  if (!campaign) return send(res, 404, { error: 'Campanha não encontrada nesta loja.' });
+  if (campaign.type === 'BIRTHDAY') return send(res, 400, { error: 'Campanha de aniversário vai só para aniversariantes. Escolha uma campanha de promoção para disparar para todos.' });
+  const { consented, pending } = syncCampaignRecipients(req, store, campaign);
+  if (!consented) { save(); return send(res, 400, { error: 'Nenhum contato aceita promoções no momento.' }); }
+  if (whatsappApiConfigured(store)) {
+    const { sent, errors } = await dispatchCampaignApi(store, campaign);
+    audit('campaign.dispatch-all.api', campaign.title + ' sent=' + sent);
+    save();
+    return send(res, 200, { mode: 'api', consented, pending: campaign.recipients.filter(r => !r.sentAt).length, sent, errors, campaign: campaignView(campaign) });
+  }
+  audit('campaign.dispatch-all.assisted', campaign.title + ' pending=' + pending);
+  save();
+  send(res, 200, { mode: 'assisted', consented, pending, sent: 0, errors: [], campaign: campaignView(campaign) });
 });
 // Envio pela API oficial (só se a loja configurou token/número/template próprios)
 route('POST', /^\/api\/stores\/([^/]+)\/campaigns\/([^/]+)\/send-api$/, async (req, res, m) => {
@@ -374,24 +438,10 @@ route('POST', /^\/api\/stores\/([^/]+)\/campaigns\/([^/]+)\/send-api$/, async (r
   const store = db.stores.find(s => s.id === m[1]);
   const campaign = db.campaigns.find(c => c.id === m[2] && c.storeId === m[1]);
   if (!campaign) return send(res, 404, { error: 'Campanha não encontrada.' });
-  const cfg = store.whatsappApi;
-  if (!cfg.phoneNumberId || !cfg.token || !cfg.templateName)
+  if (!whatsappApiConfigured(store))
     return send(res, 400, { error: 'API oficial do WhatsApp não configurada. Configure número, token e template aprovados, ou use o envio assistido.' });
-  let sent = 0; const errors = [];
-  for (const r of campaign.recipients.filter(x => !x.sentAt)) {
-    try {
-      const resp = await fetch(`https://graph.facebook.com/v21.0/${cfg.phoneNumberId}/messages`, {
-        method: 'POST',
-        headers: { Authorization: 'Bearer ' + cfg.token, 'Content-Type': 'application/json' },
-        body: JSON.stringify({ messaging_product: 'whatsapp', to: r.phone, type: 'template',
-          template: { name: cfg.templateName, language: { code: cfg.language || 'pt_BR' },
-            components: [{ type: 'body', parameters: [{ type: 'text', text: r.name.split(' ')[0] }, { type: 'text', text: store.name }] }] } }),
-      });
-      if (!resp.ok) throw new Error('HTTP ' + resp.status);
-      r.sentAt = now(); r.channel = 'whatsapp-api'; sent++;
-    } catch (e) { errors.push({ phone: r.phone, error: String(e.message || e) }); }
-  }
-  campaign.status = campaign.recipients.every(r => r.sentAt) ? 'SENT' : 'PARTIAL';
+  syncCampaignRecipients(req, store, campaign);
+  const { sent, errors } = await dispatchCampaignApi(store, campaign);
   save();
   send(res, 200, { sent, errors, campaign: campaignView(campaign) });
 });
