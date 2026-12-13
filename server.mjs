@@ -220,6 +220,81 @@ async function dispatchCampaignApi(req, store, campaign) {
   return { sent, errors };
 }
 const whatsappApiConfigured = (store) => Boolean(store.whatsappApi?.phoneNumberId && store.whatsappApi?.token && store.whatsappApi?.templateName);
+// --- Rede da loja: hotspot privado pelo Wi-Fi ---
+// Sem vínculo confirmado, nada é bloqueado (ECOS BEACH não trava antes de vincular).
+// Depois do vínculo, página do cliente e cadastro só funcionam do IP público da
+// rede da loja (todos no mesmo Wi-Fi saem pelo mesmo IP). Painel/admin sempre acessível.
+// IP: na Vercel usa cabeçalhos definidos pela plataforma (não o x-forwarded-for cru,
+// que o cliente pode forjar); fora dela, endereço do socket.
+const normalizeIp = (raw) => {
+  let ip = String(raw || '').trim().toLowerCase().replace(/^\[|\]$/g, '');
+  if (ip.startsWith('::ffff:')) ip = ip.slice(7);
+  if (ip === '::1') ip = '127.0.0.1';
+  return ip;
+};
+function clientIp(req) {
+  if (process.env.HOTSPOT_ALLOW_TEST_IP === '1' && req.headers['x-test-client-ip'])
+    return normalizeIp(req.headers['x-test-client-ip']);
+  if (process.env.VERCEL) {
+    const v = req.headers['x-vercel-forwarded-for'] || req.headers['x-real-ip'];
+    if (v) return normalizeIp(String(v).split(',')[0]);
+  }
+  return normalizeIp(req.socket?.remoteAddress || '');
+}
+const validIp = (ip) => {
+  ip = normalizeIp(ip);
+  if (/^(\d{1,3}\.){3}\d{1,3}$/.test(ip)) return ip.split('.').every(n => Number(n) <= 255);
+  return /^[0-9a-f:]+$/.test(ip) && ip.includes(':') && ip.length <= 45;
+};
+const ipv4Num = (ip) => ip.split('.').reduce((a, n) => a * 256 + Number(n), 0);
+function ipMatches(ip, entry) {
+  ip = normalizeIp(ip); entry = String(entry || '').trim().toLowerCase();
+  if (!entry) return false;
+  if (entry.includes('/')) {
+    const [base, bitsRaw] = entry.split('/');
+    const bits = Number(bitsRaw);
+    if (!/^(\d{1,3}\.){3}\d{1,3}$/.test(ip) || !/^(\d{1,3}\.){3}\d{1,3}$/.test(base) || !(bits >= 0 && bits <= 32)) return false;
+    if (bits === 0) return true;
+    const mask = (0xffffffff << (32 - bits)) >>> 0;
+    return (ipv4Num(ip) & mask) === (ipv4Num(base) & mask);
+  }
+  return ip === normalizeIp(entry);
+}
+const validCidrOrIp = (v) => {
+  v = String(v || '').trim();
+  if (v.includes('/')) { const [b, bits] = v.split('/'); return validIp(b) && /^(\d{1,3}\.){3}\d{1,3}$/.test(normalizeIp(b)) && Number(bits) >= 0 && Number(bits) <= 32; }
+  return validIp(v);
+};
+const networkOf = (store) => store.network || { enabled: false, ips: [], localRanges: [], gateway: '', expiryDays: 180 };
+function networkAllowed(req, store) {
+  const net = networkOf(store);
+  if (!net.enabled || !net.ips?.length) return { allowed: true, locked: false, ip: clientIp(req) };
+  const ip = clientIp(req);
+  const t = Date.now();
+  const hit = net.ips.find(e => ipMatches(ip, e.ip) && (!e.expiresAt || new Date(e.expiresAt).getTime() > t));
+  const expiredHit = !hit && net.ips.some(e => ipMatches(ip, e.ip));
+  // Faixa local/gateway: vale quando o sistema roda dentro da rede (IP privado do cliente).
+  const localHit = (net.localRanges || []).some(r => ipMatches(ip, r));
+  return { allowed: Boolean(hit || localHit), locked: true, ip, expired: expiredHit && !localHit };
+}
+const networkView = (req, store) => {
+  const net = networkOf(store);
+  const check = networkAllowed(req, store);
+  return { enabled: Boolean(net.enabled && net.ips?.length), ips: net.ips || [], localRanges: net.localRanges || [],
+    gateway: net.gateway || '', expiryDays: net.expiryDays || 180, currentIp: check.ip,
+    currentAllowed: check.allowed, updatedAt: net.updatedAt || null };
+};
+const NETWORK_BLOCKED_MSG = 'Conecte no Wi-Fi da loja para usar o hotspot. Este cadastro só funciona na rede da loja.';
+function captiveNetworkGuard(req, res, store) {
+  const check = networkAllowed(req, store);
+  if (check.allowed) return true;
+  send(res, 403, { error: check.expired
+    ? 'O vínculo da rede da loja venceu. Peça para a loja renovar em Configurações → Rede da loja, estando no Wi-Fi da loja.'
+    : NETWORK_BLOCKED_MSG,
+    networkBlocked: true, storeName: store.name });
+  return false;
+}
+
 // Promoção de boas-vindas: ao cadastrar/conectar, entra na campanha ativa.
 // Com API oficial configurada, dispara template com imagem+texto na hora; sem API,
 // fica em fila assistida no painel (nunca promete automático sem a Meta ligada).
@@ -293,6 +368,7 @@ route('POST', /^\/api\/stores\/register$/, async (req, res) => {
     birthdayMessage: 'Feliz aniversário, {nome}! 🎉 A {loja} preparou um presente para você: use o cupom {cupom} hoje. Te esperamos!',
     promoMessage: 'Olá, {nome}! A {loja} tem uma novidade para você. Passe aqui e aproveite!',
     whatsappApi: { phoneNumberId: '', token: '', templateName: '', language: 'pt_BR' },
+    network: { enabled: false, ips: [], localRanges: [], gateway: '', expiryDays: 180 },
     createdAt: now(),
   };
   const user = { id: id('usr'), name: b.ownerName, email, role: 'STORE_ADMIN', storeId: store.id, status: 'PENDING', passwordHash: hashPw(b.password), createdAt: now() };
@@ -319,11 +395,13 @@ route('POST', /^\/api\/master\/stores\/([^/]+)\/(activate|deactivate)$/, (req, r
 route('GET', /^\/api\/captive\/([^/]+)$/, (req, res, m) => {
   const store = db.stores.find(s => s.captiveToken === m[1]);
   if (!store || store.status !== 'ACTIVE') return send(res, 404, { error: 'Hotspot não encontrado ou desativado.' });
-  send(res, 200, { store: publicStore(store), banner: latestBanner(store.id) });
+  if (!captiveNetworkGuard(req, res, store)) return;
+  send(res, 200, { store: publicStore(store), banner: latestBanner(store.id), networkLocked: networkAllowed(req, store).locked });
 });
 route('POST', /^\/api\/captive\/([^/]+)\/register$/, async (req, res, m) => {
   const store = db.stores.find(s => s.captiveToken === m[1]);
   if (!store || store.status !== 'ACTIVE') return send(res, 404, { error: 'Hotspot não encontrado ou desativado.' });
+  if (!captiveNetworkGuard(req, res, store)) return;
   const b = await bodyJson(req);
   const phone = validPhone(b.whatsapp);
   if (!b.name || String(b.name).trim().length < 2) return send(res, 400, { error: 'Informe seu nome.' });
@@ -388,6 +466,7 @@ route('GET', /^\/api\/stores\/([^/]+)\/dashboard$/, (req, res, m) => {
   send(res, 200, {
     store: { ...publicStore(store), status: store.status, birthdayMessage: store.birthdayMessage, promoMessage: store.promoMessage,
       whatsappApi: { phoneNumberId: store.whatsappApi.phoneNumberId, templateName: store.whatsappApi.templateName, language: store.whatsappApi.language, templateImage: store.whatsappApi.templateImage !== false, tokenConfigured: Boolean(store.whatsappApi.token), configured: whatsappApiConfigured(store) },
+      network: networkView(req, store),
       welcomeCampaign: (() => { const w = welcomeCampaign(store.id); return w ? { id: w.id, title: w.title, images: campaignPublicImages(w), queued: w.recipients.filter(r => !r.sentAt).length } : null; })() },
     stats: { contacts: contacts.length, optedIn: contacts.filter(c => c.consent).length, birthdayToday: today.length, birthdayMonth: month.length, campaigns: db.campaigns.filter(c => c.storeId === store.id).length, welcomeQueued: (welcomeCampaign(store.id)?.recipients.filter(r => !r.sentAt).length || 0) },
     birthdayToday: today,
@@ -426,6 +505,80 @@ route('PUT', /^\/api\/stores\/([^/]+)\/settings$/, async (req, res, m) => {
   if (b.regenerateToken) store.captiveToken = crypto.randomBytes(18).toString('hex');
   save();
   send(res, 200, { store: publicStore(store) });
+});
+// Rede da loja: vincular o Wi-Fi atual (só dono/master logado, com confirmação).
+// A trava só liga depois do vínculo; painel continua acessível de qualquer rede
+// para poder renovar se o IP da loja mudar.
+route('GET', /^\/api\/stores\/([^/]+)\/network$/, (req, res, m) => {
+  if (!requireStore(req, res, m[1])) return;
+  const store = db.stores.find(s => s.id === m[1]);
+  if (!store) return send(res, 404, { error: 'Loja não encontrada.' });
+  send(res, 200, { network: networkView(req, store) });
+});
+route('POST', /^\/api\/stores\/([^/]+)\/network\/bind$/, async (req, res, m) => {
+  const a = requireStore(req, res, m[1]); if (!a) return;
+  const store = db.stores.find(s => s.id === m[1]);
+  if (!store) return send(res, 404, { error: 'Loja não encontrada.' });
+  const b = await bodyJson(req);
+  if (b.confirm !== true) return send(res, 400, { error: 'Confirme que você está conectado no Wi-Fi da loja.' });
+  const ip = clientIp(req);
+  if (!validIp(ip)) return send(res, 400, { error: 'Não foi possível identificar o IP desta rede.' });
+  store.network = networkOf(store);
+  const expiryDays = Math.min(365, Math.max(7, Number(b.expiryDays) || store.network.expiryDays || 180));
+  store.network.expiryDays = expiryDays;
+  const entry = { ip, label: String(b.label || 'Wi-Fi da loja').slice(0, 80), addedAt: now(),
+    addedBy: a.user.email, expiresAt: new Date(Date.now() + expiryDays * 864e5).toISOString() };
+  store.network.ips = [...(store.network.ips || []).filter(e => normalizeIp(e.ip) !== ip), entry].slice(-10);
+  store.network.enabled = true;
+  store.network.updatedAt = now();
+  audit('network.bind', store.name + ' ' + ip); save();
+  send(res, 200, { network: networkView(req, store), message: 'Rede vinculada. A partir de agora o cadastro do cliente só funciona neste Wi-Fi.' });
+});
+route('POST', /^\/api\/stores\/([^/]+)\/network\/unbind$/, async (req, res, m) => {
+  if (!requireStore(req, res, m[1])) return;
+  const store = db.stores.find(s => s.id === m[1]);
+  if (!store) return send(res, 404, { error: 'Loja não encontrada.' });
+  const b = await bodyJson(req);
+  store.network = networkOf(store);
+  if (b.ip) store.network.ips = (store.network.ips || []).filter(e => normalizeIp(e.ip) !== normalizeIp(b.ip));
+  else store.network.ips = [];
+  if (!store.network.ips.length) store.network.enabled = false;
+  store.network.updatedAt = now();
+  audit('network.unbind', store.name + ' ' + (b.ip || 'todas')); save();
+  send(res, 200, { network: networkView(req, store) });
+});
+route('PUT', /^\/api\/stores\/([^/]+)\/network$/, async (req, res, m) => {
+  if (!requireStore(req, res, m[1])) return;
+  const store = db.stores.find(s => s.id === m[1]);
+  if (!store) return send(res, 404, { error: 'Loja não encontrada.' });
+  const b = await bodyJson(req);
+  store.network = networkOf(store);
+  if (Array.isArray(b.localRanges)) {
+    const ranges = b.localRanges.map(x => String(x).trim()).filter(Boolean).slice(0, 10);
+    if (!ranges.every(validCidrOrIp)) return send(res, 400, { error: 'Faixa local inválida. Use IP ou CIDR, ex.: 192.168.1.0/24.' });
+    store.network.localRanges = ranges;
+  }
+  if (typeof b.gateway === 'string') {
+    if (b.gateway && !validIp(b.gateway)) return send(res, 400, { error: 'Gateway inválido.' });
+    store.network.gateway = b.gateway.trim();
+  }
+  if (Array.isArray(b.addIps)) {
+    const ips = b.addIps.map(x => String(x).trim()).filter(Boolean).slice(0, 10);
+    if (!ips.every(validCidrOrIp)) return send(res, 400, { error: 'IP/faixa inválida. Use IP ou CIDR, ex.: 177.10.20.30 ou 177.10.20.0/24.' });
+    const expiryDays = store.network.expiryDays || 180;
+    for (const ip of ips) {
+      store.network.ips = [...(store.network.ips || []).filter(e => e.ip !== ip),
+        { ip, label: 'IP cadastrado manualmente', addedAt: now(), expiresAt: new Date(Date.now() + expiryDays * 864e5).toISOString() }].slice(-10);
+    }
+    if (ips.length) store.network.enabled = true;
+  }
+  if (typeof b.enabled === 'boolean') {
+    if (b.enabled && !store.network.ips?.length) return send(res, 400, { error: 'Vincule a rede da loja antes de ligar a trava.' });
+    store.network.enabled = b.enabled;
+  }
+  store.network.updatedAt = now();
+  audit('network.settings', store.name); save();
+  send(res, 200, { network: networkView(req, store) });
 });
 route('POST', /^\/api\/stores\/([^/]+)\/campaigns$/, async (req, res, m) => {
   if (!requireStore(req, res, m[1])) return;

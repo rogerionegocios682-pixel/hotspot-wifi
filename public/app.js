@@ -5,7 +5,7 @@ const user = () => { try { return JSON.parse(localStorage.getItem('hotspot_user'
 async function api(path, opts = {}) {
   const r = await fetch(path, { ...opts, headers: { 'Content-Type': 'application/json', ...(token() ? { Authorization: 'Bearer ' + token() } : {}), ...(opts.headers || {}) } });
   const data = await r.json().catch(() => ({}));
-  if (!r.ok) throw new Error(data.error || 'Erro ' + r.status);
+  if (!r.ok) { const e = new Error(data.error || 'Erro ' + r.status); e.data = data; e.status = r.status; throw e; }
   return data;
 }
 const maskPhone = (v) => {
@@ -63,7 +63,13 @@ async function captive(captiveToken) {
   let store;
   let banner = null;
   try { const r = await api('/api/captive/' + captiveToken); store = r.store; banner = r.banner; }
-  catch (e) { app.innerHTML = `<div class="center"><div class="card"><h1>Wi-Fi</h1><div class="error">${esc(e.message)}</div></div></div>`; return; }
+  catch (e) {
+    app.innerHTML = e.data?.networkBlocked
+      ? `<div class="center"><div class="card" style="text-align:center"><h1>📶 ${esc(e.data.storeName || 'Wi-Fi da loja')}</h1>
+         <div class="error">${esc(e.message)}</div>
+         <p class="muted">Este hotspot é privado da rede da loja. Conecte no Wi-Fi da loja e abra o QR Code de novo.</p></div></div>`
+      : `<div class="center"><div class="card"><h1>Wi-Fi</h1><div class="error">${esc(e.message)}</div></div></div>`;
+    return; }
   document.title = 'Wi-Fi — ' + store.name;
   app.innerHTML = `<div class="center"><div class="card">
     ${store.logoUrl ? `<img class="logo" src="${esc(store.logoUrl)}" alt="">` : ''}
@@ -197,6 +203,12 @@ async function panel() {
              ? '<p class="muted">API oficial do WhatsApp ligada: quem se cadastrar recebe imagem + texto automaticamente pelo template aprovado.</p>'
              : '<p class="muted">⚠️ API oficial do WhatsApp ainda não ligada: quem se cadastrar entra na fila da campanha para envio assistido com a imagem. Para automático de verdade, configure em Configurações (Meta Business, número dedicado e template aprovado com cabeçalho de imagem).</p>'}`
         : '<p class="muted">Nenhuma campanha marcada como boas-vindas. Crie uma campanha com banner e marque “Promoção de boas-vindas para novos cadastros”, ou ative numa campanha existente.</p>'}
+      </div>
+      <div class="card"><h2>🔒 Rede da loja (hotspot privado)</h2>
+      ${store.network?.enabled
+        ? `<p>Trava ligada: o cadastro do cliente <strong>só funciona no Wi-Fi da loja</strong> (${store.network.ips.length} rede(s) vinculada(s)). Em outro Wi-Fi ou no 4G, aparece “conecte no Wi-Fi da loja”.</p>
+           <p class="muted">Você está agora na rede ${esc(store.network.currentIp || '')} — ${store.network.currentAllowed ? '✅ é uma rede vinculada' : '⚠️ não é a rede vinculada (o painel continua acessível para renovar)'}.</p>`
+        : `<p class="muted">Ainda sem vínculo: o link/QR abre em qualquer internet. Para deixar privado, conecte no Wi-Fi da loja e vincule em <strong>Configurações → Rede da loja</strong>.</p>`}
       </div>
       <div class="card"><h2>Link do hotspot da loja</h2>
       <p class="muted">Configure este endereço no roteador (página cativa) ou compartilhe para testar:</p>
@@ -401,7 +413,29 @@ async function panel() {
       <label class="check"><input type="checkbox" name="templateImage" ${store.whatsappApi.templateImage ? 'checked' : ''}>
         <span>Template tem cabeçalho de imagem (envia a foto da promoção, não só link)</span></label>
       <div id="msg"></div><button class="btn block">Salvar configurações</button></form>
-      <p><button class="btn secondary" id="regen">Gerar novo link do hotspot</button></p></div>`;
+      <p><button class="btn secondary" id="regen">Gerar novo link do hotspot</button></p></div>
+    <div class="card"><h2>🔒 Rede da loja — hotspot privado pelo Wi-Fi</h2>
+      <p class="muted">Com a rede vinculada, a página do cliente e o cadastro <strong>só funcionam para quem está no Wi-Fi da loja</strong>. Em outro Wi-Fi ou no 4G, o cliente vê “conecte no Wi-Fi da loja” e não cadastra. O painel continua acessível de qualquer lugar, para você renovar se o IP da loja mudar.</p>
+      <p>Você está agora na rede: <strong>${esc(store.network?.currentIp || '—')}</strong>
+      ${store.network?.enabled ? (store.network.currentAllowed ? '✅ rede vinculada' : '⚠️ esta não é a rede vinculada') : '(ainda sem vínculo — nada está bloqueado)'}</p>
+      <div id="netMsg"></div>
+      <button class="btn block" id="bindNet">Estou no Wi-Fi da loja, vincular esta rede</button>
+      ${store.network?.ips?.length ? `<h3>Redes vinculadas</h3>
+        ${store.network.ips.map(e => `<p>📶 ${esc(e.ip)} · ${esc(e.label || '')}<br>
+          <span class="muted">vinculada em ${esc(fmtDate(String(e.addedAt || '').slice(0,10)))} · vale até ${esc(fmtDate(String(e.expiresAt || '').slice(0,10)))}</span>
+          <button class="btn secondary" data-unbind="${esc(e.ip)}">Remover</button></p>`).join('')}
+        <p><button class="btn secondary" id="unbindAll">Desligar trava e remover vínculos</button></p>` : ''}
+      <form id="netForm">
+        <label>Faixa local da loja (opcional, MikroTik/UniFi) — ex.: 192.168.1.0/24</label>
+        <input name="localRanges" value="${esc((store.network?.localRanges || []).join(', '))}" placeholder="192.168.1.0/24">
+        <label>Gateway do roteador (opcional) — ex.: 192.168.1.1</label>
+        <input name="gateway" value="${esc(store.network?.gateway || '')}" placeholder="192.168.1.1">
+        <label>Adicionar outro IP público da loja (opcional, se tiver 2 internets)</label>
+        <input name="addIp" placeholder="177.10.20.30">
+        <button class="btn secondary">Salvar rede local</button>
+      </form>
+      <p class="muted">Se a internet da loja trocar de IP, conecte no Wi-Fi da loja, entre no painel e toque de novo em “vincular esta rede”. Com MikroTik/UniFi, a liberação real da internet continua pelo roteador; esta trava impede cadastro fora da rede.</p>
+    </div>`;
     document.getElementById('f').addEventListener('submit', async (e) => {
       e.preventDefault();
       const d = Object.fromEntries(new FormData(e.target));
@@ -415,6 +449,32 @@ async function panel() {
       if (!confirm('Gerar novo link invalida o atual no roteador. Continuar?')) return;
       await api(`/api/stores/${u.storeId}/settings`, { method: 'PUT', body: JSON.stringify({ regenerateToken: true }) }); panel();
     };
+    document.getElementById('bindNet').onclick = async () => {
+      if (!confirm('Você está conectado no Wi-Fi da loja agora?\n\nAo vincular, o cadastro do cliente só vai funcionar nesta rede. Em outro Wi-Fi ou no 4G, não cadastra.')) return;
+      try {
+        const r = await api(`/api/stores/${u.storeId}/network/bind`, { method: 'POST', body: JSON.stringify({ confirm: true, label: 'Wi-Fi da loja' }) });
+        alert(r.message); panel();
+      } catch (e) { document.getElementById('netMsg').innerHTML = `<div class="error">${esc(e.message)}</div>`; }
+    };
+    c.querySelectorAll('[data-unbind]').forEach(b => b.onclick = async () => {
+      if (!confirm('Remover esta rede vinculada?')) return;
+      await api(`/api/stores/${u.storeId}/network/unbind`, { method: 'POST', body: JSON.stringify({ ip: b.dataset.unbind }) }); panel();
+    });
+    const unbindAll = document.getElementById('unbindAll');
+    if (unbindAll) unbindAll.onclick = async () => {
+      if (!confirm('Desligar a trava? O link/QR volta a abrir em qualquer internet.')) return;
+      await api(`/api/stores/${u.storeId}/network/unbind`, { method: 'POST', body: '{}' }); panel();
+    };
+    document.getElementById('netForm').addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const d = Object.fromEntries(new FormData(e.target));
+      try {
+        await api(`/api/stores/${u.storeId}/network`, { method: 'PUT', body: JSON.stringify({
+          localRanges: String(d.localRanges || '').split(',').map(x => x.trim()).filter(Boolean),
+          gateway: d.gateway || '', addIps: d.addIp ? [d.addIp] : [] }) });
+        panel();
+      } catch (err) { document.getElementById('netMsg').innerHTML = `<div class="error">${esc(err.message)}</div>`; }
+    });
   }
 }
 async function createCampaign(storeId, type, title, message, images = [], welcome = false) {

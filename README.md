@@ -33,6 +33,12 @@ nascem pendentes e o master ativa no Painel Master.
 - Segurança: senhas com hash scrypt, sessões assinadas, isolamento por
   loja testado, contatos nunca públicos, descadastro por link assinado,
   só quem consentiu entra em campanha.
+- Rede da loja (hotspot privado): em Configurações, estando no Wi-Fi da
+  loja, **vincular esta rede** captura o IP público da loja e liga a trava:
+  página do cliente e cadastro só funcionam nessa rede; em outro Wi-Fi/4G
+  aparece "conecte no Wi-Fi da loja". Suporta mais de um IP, faixa local/
+  gateway (MikroTik/UniFi), remoção e renovação (vínculo vale 180 dias).
+  Sem vínculo confirmado nada é bloqueado; painel sempre acessível ao dono.
 - Roteador: guia MikroTik/UniFi/roteador comum em `docs/guia-roteador.md`
   e exemplo `docs/mikrotik-exemplo.rsc` sem senhas reais.
 

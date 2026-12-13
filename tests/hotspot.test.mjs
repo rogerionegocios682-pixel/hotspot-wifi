@@ -19,17 +19,18 @@ const DATA = '/tmp/hotspot-test-data.json';
 fs.rmSync(DATA, { force: true });
 const proc = spawn('node', ['server.mjs'], {
   cwd: new URL('..', import.meta.url).pathname,
-  env: { ...process.env, PORT: String(PORT), HOTSPOT_DATA: DATA, HOTSPOT_SECRET: 'test-secret', WHATSAPP_GRAPH_BASE: waBase },
+  env: { ...process.env, PORT: String(PORT), HOTSPOT_DATA: DATA, HOTSPOT_SECRET: 'test-secret', WHATSAPP_GRAPH_BASE: waBase, HOTSPOT_ALLOW_TEST_IP: '1' },
   stdio: 'ignore',
 });
 const base = `http://localhost:${PORT}`;
 let passed = 0;
 const ok = (name, cond) => { assert(cond, name); passed++; console.log('ok -', name); };
 async function req(path, opts = {}, token) {
-  const r = await fetch(base + path, { ...opts, headers: { 'Content-Type': 'application/json', ...(token ? { Authorization: 'Bearer ' + token } : {}) } });
+  const { ip, ...rest } = opts;
+  const r = await fetch(base + path, { ...rest, headers: { 'Content-Type': 'application/json', ...(token ? { Authorization: 'Bearer ' + token } : {}), ...(ip ? { 'x-test-client-ip': ip } : {}) } });
   return { status: r.status, data: await r.json().catch(() => ({})) };
 }
-const post = (path, body, token) => req(path, { method: 'POST', body: JSON.stringify(body) }, token);
+const post = (path, body, token, ip) => req(path, { method: 'POST', body: JSON.stringify(body), ip }, token);
 const today = new Date();
 const birthToday = `1990-${String(today.getMonth() + 1).padStart(2, '0')}-${String(today.getDate()).padStart(2, '0')}`;
 
@@ -163,6 +164,44 @@ try {
   ok('desativar boas-vindas', toggleOff.data.campaign.welcome === false);
   const appJs = fs.readFileSync(new URL('../public/app.js', import.meta.url), 'utf8');
   ok('envio assistido usa Web Share com arquivo e fallback wa.me', appJs.includes('navigator.canShare({ files })') && appJs.includes('new File(') && appJs.includes('window.open(recipient.waLink'));
+
+  // Rede da loja: sem vínculo nada bloqueia; após vincular, só no Wi-Fi da loja
+  const beforeBind = await req('/api/captive/' + captiveToken, { ip: '8.8.8.8' });
+  ok('sem vínculo, página abre de qualquer rede (não bloqueia antes)', beforeBind.status === 200);
+  const bindNoConfirm = await post(`/api/stores/${storeId}/network/bind`, {}, storeToken, '177.10.20.30');
+  ok('vincular exige confirmação de estar no Wi-Fi da loja', bindNoConfirm.status === 400);
+  const bind = await post(`/api/stores/${storeId}/network/bind`, { confirm: true }, storeToken, '177.10.20.30');
+  ok('vincular rede da loja liga a trava', bind.status === 200 && bind.data.network.enabled === true && bind.data.network.currentAllowed === true);
+  const inside = await req('/api/captive/' + captiveToken, { ip: '177.10.20.30' });
+  ok('no Wi-Fi da loja a página abre', inside.status === 200 && inside.data.networkLocked === true);
+  const outside = await req('/api/captive/' + captiveToken, { ip: '8.8.8.8' });
+  ok('em outro Wi-Fi/4G a página bloqueia', outside.status === 403 && outside.data.networkBlocked === true && /Wi-Fi da loja/.test(outside.data.error));
+  const outsideReg = await post(`/api/captive/${captiveToken}/register`, { name: 'Fora', whatsapp: '81922221111', birthDate: '1990-01-01', consent: true }, null, '8.8.8.8');
+  ok('fora da rede não cadastra', outsideReg.status === 403);
+  const insideReg = await post(`/api/captive/${captiveToken}/register`, { name: 'Dentro Loja', whatsapp: '81922221111', birthDate: '1990-01-01', consent: true }, null, '177.10.20.30');
+  ok('na rede da loja cadastra', insideReg.status === 201);
+  const panelOutside = await req(`/api/stores/${storeId}/dashboard`, { ip: '8.8.8.8' }, storeToken);
+  ok('painel continua acessível fora da rede p/ renovar', panelOutside.status === 200 && panelOutside.data.store.network.enabled === true && panelOutside.data.store.network.currentAllowed === false);
+  const forged = await fetch(base + '/api/captive/' + captiveToken, { headers: { 'x-forwarded-for': '177.10.20.30' } });
+  ok('x-forwarded-for forjado não fura a trava', forged.status === 403);
+  const bindSecond = await post(`/api/stores/${storeId}/network/bind`, { confirm: true, label: 'Segunda internet' }, storeToken, '177.10.20.31');
+  ok('suporta mais de uma rede vinculada', bindSecond.data.network.ips.length === 2);
+  const secondOk = await req('/api/captive/' + captiveToken, { ip: '177.10.20.31' });
+  ok('segunda rede também abre', secondOk.status === 200);
+  const localCfg = await req(`/api/stores/${storeId}/network`, { method: 'PUT', body: JSON.stringify({ localRanges: ['192.168.1.0/24'], gateway: '192.168.1.1' }), ip: '8.8.8.8' }, storeToken);
+  ok('faixa local e gateway salvos', localCfg.status === 200 && localCfg.data.network.gateway === '192.168.1.1');
+  const localOk = await req('/api/captive/' + captiveToken, { ip: '192.168.1.55' });
+  ok('faixa local abre dentro da rede', localOk.status === 200);
+  const unbindOne = await post(`/api/stores/${storeId}/network/unbind`, { ip: '177.10.20.31' }, storeToken, '8.8.8.8');
+  ok('remover um vínculo mantém a trava', unbindOne.data.network.enabled === true && unbindOne.data.network.ips.length === 1);
+  const otherNet = await req(`/api/stores/${storeId}/network`, { ip: '8.8.8.8' }, otherLogin.data.token);
+  ok('rede isolada por loja', otherNet.status === 403);
+  const appJsNet = fs.readFileSync(new URL('../public/app.js', import.meta.url), 'utf8');
+  ok('painel tem botão vincular esta rede', appJsNet.includes('Estou no Wi-Fi da loja, vincular esta rede'));
+  const unbindAll = await post(`/api/stores/${storeId}/network/unbind`, {}, storeToken, '8.8.8.8');
+  ok('remover vínculos desliga a trava', unbindAll.data.network.enabled === false);
+  const afterUnbind = await req('/api/captive/' + captiveToken, { ip: '8.8.8.8' });
+  ok('sem trava volta a abrir', afterUnbind.status === 200);
 
   // Exportação CSV
   const csvRes = await fetch(`${base}/api/stores/${storeId}/contacts.csv`, { headers: { Authorization: 'Bearer ' + storeToken } });
